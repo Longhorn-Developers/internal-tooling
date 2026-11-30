@@ -3,3 +3,15 @@
 @source "./**/*.{ts,tsx}";
 
 @custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+:root {
+    --lhdui-color-switch-bg: #9da3ae;
+}
+
+[data-theme="dark"] {
+    --lhdui-color-switch-bg: #3b3e42;
+}
+
+@theme {
+    --color-switch: var(--lhdui-color-switch-bg);
+}

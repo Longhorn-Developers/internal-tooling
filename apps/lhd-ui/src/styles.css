@@ -4,6 +4,19 @@
 
 @custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
 
+@utility focusable {
+    @apply outline-none focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-blue-500 dark:focus-visible:outline-blue-400 focus-visible:outline-offset-2;
+}
+
+@utility interaction-transition {
+    transition:
+        color 180ms ease-in,
+        border-color 150ms ease-in,
+        background-color 150ms ease-in,
+        box-shadow 200ms ease-in,
+        transform 50ms ease-in;
+}
+
 :root {
     --lhdui-color-switch-bg: #9da3ae;
 }

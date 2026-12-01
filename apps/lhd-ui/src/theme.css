@@ -1,3 +1,16 @@
+/* ========= SPACING ========= */
+
+@theme {
+    --spacing-spacing-1: 0.125rem;
+    --spacing-spacing-2: 0.25rem;
+    --spacing-spacing-3: 0.5rem;
+    --spacing-spacing-4: 0.75rem;
+    --spacing-spacing-5: 1rem;
+    --spacing-spacing-6: 1.25rem;
+    --spacing-spacing-7: 1.5rem;
+    --spacing-spacing-8: 2rem;
+}
+
 /* ========= UT COLORS =========
  * These are taken straight from https://umac.utexas.edu/brand-center/colors/
  * All colors are prefixed with --color-ut-

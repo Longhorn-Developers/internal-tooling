@@ -1,6 +1,6 @@
-import clsx from 'clsx';
-import React from 'react';
-import Text from '../../typography/Text/Text';
+import clsx from 'clsx'
+import React from 'react'
+import Text from '../../typography/Text/Text'
 
 const buttonColors = {
     neutral: '[--button-color:var(--color-content)]',
@@ -12,14 +12,14 @@ const buttonColors = {
     'ut-steel': '[--button-color:var(--color-ut-steel)]',
     'ut-blue': '[--button-color:var(--color-ut-blue)]',
     'ut-teal': '[--button-color:var(--color-ut-teal)]',
-} as const;
+} as const
 
 interface ButtonProps extends Omit<React.ButtonHTMLAttributes<HTMLButtonElement>, 'color'> {
-    variant?: 'filled' | 'outline' | 'minimal';
-    size?: 'regular' | 'small' | 'mini';
-    icon?: React.FC<React.SVGProps<SVGSVGElement>>;
-    iconProps?: React.SVGProps<SVGSVGElement>;
-    color: keyof typeof buttonColors;
+    variant?: 'filled' | 'outline' | 'minimal'
+    size?: 'regular' | 'small' | 'mini'
+    icon?: React.FC<React.SVGProps<SVGSVGElement>>
+    iconProps?: React.SVGProps<SVGSVGElement>
+    color: keyof typeof buttonColors
 }
 
 /**
@@ -43,10 +43,10 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
             children,
             ...rest
         },
-        ref
+        ref,
     ) => {
-        const Icon = icon;
-        const isIconOnly = !children && !!icon;
+        const Icon = icon
+        const isIconOnly = !children && !!icon
 
         return (
             <button
@@ -59,14 +59,16 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
                     buttonColors[color],
                     {
                         'w-auto': !isIconOnly,
-                        'bg-(--button-color) text-white!': variant === 'filled' && color !== 'neutral',
+                        'bg-(--button-color) text-white!':
+                            variant === 'filled' && color !== 'neutral',
                         'bg-surface-hover': variant === 'filled' && color === 'neutral',
                         'text-content': color === 'neutral',
                         'bg-transparent': variant !== 'filled',
                         'text-(--button-color)': variant !== 'filled' && color !== 'neutral',
                         'hover:enabled:bg-(--button-color)/8':
                             variant !== 'filled' && color !== 'neutral',
-                        'hover:enabled:bg-surface-hover': variant !== 'filled' && color === 'neutral',
+                        'hover:enabled:bg-surface-hover':
+                            variant !== 'filled' && color === 'neutral',
                         'hover:enabled:shadow-md active:enabled:shadow-sm shadow-black/20':
                             variant === 'filled',
                         'border-current border stroke-width-[1px]': variant === 'outline',
@@ -78,7 +80,7 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
                         'h-6 p-spacing-2': size === 'mini' && !isIconOnly,
                         'h-6 w-6 p-0': size === 'mini' && isIconOnly,
                     },
-                    className
+                    className,
                 )}
                 title={title}
                 disabled={disabled}
@@ -89,14 +91,14 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
                 {!isIconOnly && (
                     <Text
                         variant={size === 'regular' ? 'h4' : 'small'}
-                        className='inline-flex translate-y-0.08 items-center gap-2 text-inherit!'
+                        className="inline-flex translate-y-0.08 items-center gap-2 text-inherit!"
                     >
                         {children}
                     </Text>
                 )}
             </button>
-        );
-    }
-);
+        )
+    },
+)
 
-Button.displayName = 'Button';
+Button.displayName = 'Button'

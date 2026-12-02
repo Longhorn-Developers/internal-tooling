@@ -1,5 +1,5 @@
-import type { Meta, StoryObj } from '@storybook/react-vite';
-import Text from './Text';
+import type { Meta, StoryObj } from '@storybook/react-vite'
+import Text from './Text'
 
 // More on how to set up stories at: https://storybook.js.org/docs/writing-stories#default-export
 const meta = {
@@ -18,32 +18,32 @@ const meta = {
     argTypes: {
         children: { control: 'text' },
     },
-} satisfies Meta<typeof Text>;
+} satisfies Meta<typeof Text>
 
-export default meta;
-type Story = StoryObj<typeof meta>;
+export default meta
+type Story = StoryObj<typeof meta>
 
 // More on writing stories with args: https://storybook.js.org/docs/writing-stories/args
 export const Default: Story = {
     args: {},
-};
+}
 
 export const AllVariants: Story = {
     args: {
         children: 'The quick brown fox jumps over the lazy dog.',
     },
-    render: props => (
+    render: (props) => (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-            <Text {...props} variant='mini' />
-            <Text {...props} variant='small' />
-            <Text {...props} variant='p' />
-            <Text {...props} variant='h4' />
-            <Text {...props} variant='h3-sub' />
-            <Text {...props} variant='h3' />
-            <Text {...props} variant='h2-sub' />
-            <Text {...props} variant='h2' />
-            <Text {...props} variant='h1-sub' />
-            <Text {...props} variant='h1' />
+            <Text {...props} variant="mini" />
+            <Text {...props} variant="small" />
+            <Text {...props} variant="p" />
+            <Text {...props} variant="h4" />
+            <Text {...props} variant="h3-sub" />
+            <Text {...props} variant="h3" />
+            <Text {...props} variant="h2-sub" />
+            <Text {...props} variant="h2" />
+            <Text {...props} variant="h1-sub" />
+            <Text {...props} variant="h1" />
         </div>
     ),
     parameters: {
@@ -52,5 +52,4 @@ export const AllVariants: Story = {
             url: 'https://www.figma.com/file/8tsCay2FRqctrdcZ3r9Ahw/UTRP?type=design&node-id=324-389&mode=design&t=BoS5xBrpSsjgQXqv-4',
         },
     },
-};
-
+}

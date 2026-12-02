@@ -1,11 +1,11 @@
-import { Switch } from '@headlessui/react';
-import type { JSX } from 'react';
-import { useState } from 'react';
+import { Switch } from '@headlessui/react'
+import type { JSX } from 'react'
+import { useState } from 'react'
 
 type ToggleSwitchProps = {
-    isChecked?: boolean;
-    onChange?: (checked: boolean) => void;
-};
+    isChecked?: boolean
+    onChange?: (checked: boolean) => void
+}
 
 /**
  * A custom switch button component.
@@ -15,20 +15,20 @@ type ToggleSwitchProps = {
  * @returns The rendered SwitchButton component.
  */
 const SwitchButton = ({ isChecked = true, onChange }: ToggleSwitchProps): JSX.Element => {
-    const [state, setState] = useState({ isChecked, enabled: isChecked });
+    const [state, setState] = useState({ isChecked, enabled: isChecked })
 
     if (state.isChecked !== isChecked) {
-        setState({ isChecked, enabled: isChecked });
+        setState({ isChecked, enabled: isChecked })
     }
 
-    const enabled = state.enabled;
+    const enabled = state.enabled
 
     const handleChange = (checked: boolean) => {
-        setState({ isChecked, enabled: checked });
+        setState({ isChecked, enabled: checked })
         if (onChange) {
-            onChange(checked);
+            onChange(checked)
         }
-    };
+    }
 
     return (
         <Switch
@@ -42,8 +42,7 @@ const SwitchButton = ({ isChecked = true, onChange }: ToggleSwitchProps): JSX.El
             inline-block w-6 h-6 transform bg-white rounded-full transition-transform ease-in-out duration-200`}
             />
         </Switch>
-    );
-};
+    )
+}
 
-export default SwitchButton;
-
+export default SwitchButton

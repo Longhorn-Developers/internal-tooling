@@ -19,12 +19,18 @@
 
 :root {
     --lhdui-color-switch-bg: #9da3ae;
+    --lhdui-color-surface-hover: #edeeee;
+    --lhdui-color-content: #040506;
 }
 
 [data-theme="dark"] {
     --lhdui-color-switch-bg: #3b3e42;
+    --lhdui-color-surface-hover: #1a1a1b;
+    --lhdui-color-content: #cdcdcd;
 }
 
 @theme {
     --color-switch: var(--lhdui-color-switch-bg);
+    --color-surface-hover: var(--lhdui-color-surface-hover);
+    --color-content: var(--lhdui-color-content);
 }

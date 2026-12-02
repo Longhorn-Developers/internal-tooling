@@ -50,7 +50,7 @@ function Text<TTag extends ElementType = 'span'>({
     ...rest
 }: TextProps<TTag>): React.JSX.Element {
     const Comp = as || 'span';
-    const mergedClassName = clsx(styles.text, styles[variant || 'p'], className);
+    const mergedClassName = clsx(styles.text, styles[variant || 'p'], 'text-content', className);
 
     return <Comp className={mergedClassName} {...rest} ref={ref} />;
 }

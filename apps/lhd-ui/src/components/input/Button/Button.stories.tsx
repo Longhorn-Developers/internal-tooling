@@ -18,6 +18,10 @@ const meta = {
     },
     argTypes: {
         children: { control: 'text' },
+        variant: {
+            control: 'select',
+            options: ['filled', 'outline', 'minimal'],
+        },
     },
 } satisfies Meta<typeof Button>;
 
@@ -29,6 +33,13 @@ export const Default: Story = {
     args: {
         variant: 'filled',
         color: 'ut-charcoal',
+    },
+};
+
+export const Neutral: Story = {
+    args: {
+        variant: 'minimal',
+        color: 'neutral',
     },
 };
 
@@ -120,6 +131,7 @@ export const PrettyColors: Story = {
     },
     render: props => {
         const colorsNames = [
+            'neutral',
             'ut-white',
             'ut-burnt-orange',
             'ut-charcoal',

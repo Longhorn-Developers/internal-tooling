@@ -1,6 +1,6 @@
 import { Switch } from '@headlessui/react';
 import type { JSX } from 'react';
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 
 type ToggleSwitchProps = {
     isChecked?: boolean;
@@ -15,14 +15,16 @@ type ToggleSwitchProps = {
  * @returns The rendered SwitchButton component.
  */
 const SwitchButton = ({ isChecked = true, onChange }: ToggleSwitchProps): JSX.Element => {
-    const [enabled, setEnabled] = useState(isChecked);
+    const [state, setState] = useState({ isChecked, enabled: isChecked });
 
-    useEffect(() => {
-        setEnabled(isChecked);
-    }, [isChecked]);
+    if (state.isChecked !== isChecked) {
+        setState({ isChecked, enabled: isChecked });
+    }
+
+    const enabled = state.enabled;
 
     const handleChange = (checked: boolean) => {
-        setEnabled(checked);
+        setState({ isChecked, enabled: checked });
         if (onChange) {
             onChange(checked);
         }

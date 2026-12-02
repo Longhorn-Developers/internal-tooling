@@ -55,5 +55,5 @@ function Text<TTag extends ElementType = 'span'>({
     return <Comp className={mergedClassName} {...rest} ref={ref} />;
 }
 
-export default Text as <TTag extends ElementType = 'span'>(props: TextProps<TTag>) => React.JSX.Element;
+export default Text;
 

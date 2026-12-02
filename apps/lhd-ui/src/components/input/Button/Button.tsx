@@ -60,8 +60,10 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
                     {
                         'w-auto': !isIconOnly,
                         'bg-(--button-color) text-white!': variant === 'filled' && color !== 'neutral',
-                        'bg-surface-hover text-content': variant === 'filled' && color === 'neutral',
-                        'bg-transparent text-(--button-color)': variant !== 'filled',
+                        'bg-surface-hover': variant === 'filled' && color === 'neutral',
+                        'text-content': color === 'neutral',
+                        'bg-transparent': variant !== 'filled',
+                        'text-(--button-color)': variant !== 'filled' && color !== 'neutral',
                         'hover:enabled:bg-(--button-color)/8':
                             variant !== 'filled' && color !== 'neutral',
                         'hover:enabled:bg-surface-hover': variant !== 'filled' && color === 'neutral',
@@ -87,7 +89,7 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
                 {!isIconOnly && (
                     <Text
                         variant={size === 'regular' ? 'h4' : 'small'}
-                        className='inline-flex translate-y-0.08 items-center gap-2'
+                        className='inline-flex translate-y-0.08 items-center gap-2 text-inherit!'
                     >
                         {children}
                     </Text>

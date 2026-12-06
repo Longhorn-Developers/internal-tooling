@@ -13,6 +13,8 @@ export const fixture = (name: string): string => readFileSync(join(DIR, name), "
  * URL wins over a prefix. GraphQL posts share one URL, so they match on the body.
  */
 const ROUTES: [string, string][] = [
+    // Synthetic counts in the real Tableau CSV shape; not actual student grades.
+    ["Externaldashboard-Crosstab.csv", "course-grades.csv"],
     ["course_number=439", "coursedocs-cs439-fall2025.html"],
     ["instructor_last=Gheith", "coursedocs-gheith-fall2025.html"],
     ["coursedocs/courses/nlogon/", "coursedocs-no-search.html"],
@@ -70,8 +72,14 @@ export function stubFetch(overrides: Record<string, string | number> = {}): Fetc
 export const FIXED_NOW = new Date("2026-10-15T20:44:00Z");
 
 type Tool = {
-    config: { inputSchema: { parse: (value: unknown) => unknown } };
-    handler: (args: unknown, extra: unknown) => Promise<{ structuredContent?: unknown }>;
+    config: {
+        inputSchema: { parse: (value: unknown) => unknown };
+        outputSchema?: { parse: (value: unknown) => unknown };
+    };
+    handler: (
+        args: unknown,
+        extra: unknown,
+    ) => Promise<{ structuredContent?: unknown; isError?: boolean }>;
 };
 
 /** Registers into a recorder and calls tools through their input schema, as the server does. */
@@ -85,6 +93,7 @@ export function toolCaller(register: (server: McpServer) => void) {
         const tool = tools.get(name);
         if (!tool) throw new Error(`No such tool: ${name}`);
         const result = await tool.handler(tool.config.inputSchema.parse(args), {});
+        if (!result.isError) tool.config.outputSchema?.parse(result.structuredContent);
         return result.structuredContent as T;
     };
 }

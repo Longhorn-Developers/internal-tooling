@@ -259,12 +259,18 @@ export const cacheStats = () => ({ entries: memo.size, failures: failures.size, 
 
 export class UpstreamError extends Error {}
 
-async function get(url: string, ttlSeconds: number, accept: string): Promise<Response> {
+async function get(
+    url: string,
+    ttlSeconds: number,
+    accept: string,
+    signal?: AbortSignal,
+): Promise<Response> {
     let res: Response;
     try {
         res = await fetch(url, {
             headers: { "User-Agent": UA, Accept: accept },
             cf: { cacheTtl: ttlSeconds, cacheEverything: true },
+            signal,
         } as RequestInit);
     } catch (e) {
         throw new UpstreamError(`Could not reach ${new URL(url).host}: ${(e as Error).message}`);
@@ -283,9 +289,13 @@ function looksLikeLogin(body: string): boolean {
     );
 }
 
-export async function getText(url: string, ttlSeconds = 600): Promise<string> {
+export async function getText(
+    url: string,
+    ttlSeconds = 600,
+    signal?: AbortSignal,
+): Promise<string> {
     const body = await (
-        await get(url, ttlSeconds, "text/html,application/json;q=0.9,*/*;q=0.8")
+        await get(url, ttlSeconds, "text/html,application/json;q=0.9,*/*;q=0.8", signal)
     ).text();
     if (looksLikeLogin(body)) throw new UpstreamError(`${url} now requires a UT EID login`);
     return body;

@@ -1,13 +1,17 @@
-import { afterEach, describe, expect, it } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 import { vi } from "vite-plus/test";
 
 import { registerCourseOverview } from "../src/tools/course-overview";
+import { resetCache } from "../src/shared";
+import { type GradeLookup } from "../src/tools/course-overview/load";
 import { courseResults } from "../src/tools/course-overview/extract";
 import { courseSearchUrl, semesterCode } from "../src/tools/course-overview/urls";
 import { fixture, stubFetch, toolCaller } from "./fixtures";
 
 type Overview = {
     complete: boolean;
+    needsInput: boolean;
+    ask: string | null;
     missing: string[];
     notes: string[];
     totalFound: number;
@@ -24,6 +28,9 @@ type Overview = {
         matches: { name: string; profileUrl: string }[] | null;
         reviews: { sampleRatings: unknown[] } | null;
     }[];
+    gradeDistributions: GradeLookup[];
+    totalGradePairs: number;
+    limitations: string[];
 };
 
 const call = toolCaller(registerCourseOverview);
@@ -31,10 +38,11 @@ const overview = (args: Record<string, unknown>) => call<Overview>("get_course_o
 
 const CS439 = { subject: "C S", courseNumber: "439", timing: "Fall 2025" };
 
+beforeEach(() => resetCache());
 afterEach(() => vi.unstubAllGlobals());
 
 describe("get_course_overview", () => {
-    it("returns every section for a partial query and says what is missing", async () => {
+    it("accepts a course-level comparison without demanding a unique or professor", async () => {
         stubFetch();
         const result = await overview(CS439);
 
@@ -44,9 +52,11 @@ describe("get_course_overview", () => {
             new Set(["C S 439", "C S 439H"]),
         );
         expect(result.sections.every((s) => s.semester === "2025 Fall")).toBe(true);
-        expect(result.complete).toBe(false);
-        expect(result.missing).toEqual(["unique", "name"]);
-        expect(result.notes).toEqual(["Results may be broad or empty without unique, name."]);
+        expect(result.complete).toBe(true);
+        expect(result.needsInput).toBe(false);
+        expect(result.ask).toBeNull();
+        expect(result.missing).toEqual([]);
+        expect(result.notes).toEqual([]);
     });
 
     it("reads the year out of the timing and sends every filter to UT", async () => {
@@ -109,15 +119,16 @@ describe("get_course_overview", () => {
         expect(result.professors.map((p) => p.instructor)).toEqual(["Ahmed Gheith"]);
     });
 
-    it("passes UT's own error back and skips Rate My Professors when there is no one to rate", async () => {
+    it("asks for a useful search anchor without making an empty upstream request", async () => {
         const log = stubFetch();
         const result = await overview({});
 
         expect(result.sections).toEqual([]);
         expect(result.professors).toEqual([]);
-        expect(result.missing).toEqual(["unique", "name", "timing", "year"]);
-        expect(result.notes).toContain("Must enter some search term to begin search.");
-        expect(log).toHaveLength(1);
+        expect(result.missing).toEqual(["subject", "courseNumber"]);
+        expect(result.needsInput).toBe(true);
+        expect(result.ask).toContain("subject and courseNumber");
+        expect(log).toHaveLength(0);
     });
 
     it("says when it could not read the timing or the year", async () => {
@@ -156,6 +167,109 @@ describe("get_course_overview", () => {
         expect(result.professors).toHaveLength(3);
         expect(result.notes).toContain("Showing 50 of 60 sections; add filters to narrow.");
         expect(result.notes).toContain("Ratings shown for 3 of 4 instructors.");
+    });
+
+    it("compares grades for each actual course/instructor pair and shares the CSV", async () => {
+        const log = stubFetch();
+        const result = await overview(CS439);
+        expect(
+            result.gradeDistributions.map((grade) => [
+                grade.course,
+                grade.instructor,
+                grade.distribution?.total,
+                grade.status,
+            ]),
+        ).toEqual([
+            ["C S 439H", "Ahmed Gheith", 15, "available"],
+            ["C S 439", "Alison Norman", 30, "available"],
+            ["C S 439", "E Elnozahy", 20, "available"],
+        ]);
+        expect(log.filter((call) => call.url.includes(".csv"))).toHaveLength(2);
+        expect(result.gradeDistributions[0]?.sourceUrl).toContain("iq-analytics");
+        expect(result.limitations.join(" ")).toContain("not predictions");
+    });
+
+    it("does not turn upstream grade failures into claims that UT has not published data", async () => {
+        stubFetch({ "iq-analytics.austin.utexas.edu": 503 });
+        const result = await overview(CS439);
+        expect(result.returned).toBe(14);
+        expect(result.gradeDistributions.every((grade) => grade.status === "lookup_failed")).toBe(
+            true,
+        );
+        expect(JSON.stringify(result)).not.toContain("UT has not published");
+        expect(result.complete).toBe(false);
+        expect(result.needsInput).toBe(false);
+    });
+
+    it("uses existing caches for the complete repeated tool call", async () => {
+        const log = stubFetch();
+        const first = await overview(CS439);
+        const count = log.length;
+        const second = await overview(CS439);
+        expect(second).toEqual(first);
+        expect(log).toHaveLength(count);
+    });
+
+    it("does not substitute neighbouring sections when the unique does not match", async () => {
+        stubFetch();
+        const result = await overview({ ...CS439, unique: "00000" });
+        expect(result.sections).toEqual([]);
+        expect(result.professors).toEqual([]);
+        expect(result.gradeDistributions).toEqual([]);
+        expect(result.needsInput).toBe(true);
+        expect(result.complete).toBe(false);
+    });
+
+    it("does not arbitrarily select the first course for a single professor", async () => {
+        const html = `<strong>2 courses found.</strong><table id="results_table"><tbody>
+            <tr><td>2025 Fall</td><td>C S 439</td><td>54935</td><td>Systems</td><td>Alison Norman</td></tr>
+            <tr><td>2025 Fall</td><td>C S 439H</td><td>54945</td><td>Honors</td><td>Alison Norman</td></tr>
+        </tbody></table>`;
+        stubFetch({ "coursedocs/courses/nlogon/": html });
+        const result = await overview({ name: "Alison Norman" });
+        expect(result.gradeDistributions.map((grade) => grade.course)).toEqual([
+            "C S 439",
+            "C S 439H",
+        ]);
+        expect(
+            result.gradeDistributions.every((grade) => grade.instructor === "Alison Norman"),
+        ).toBe(true);
+    });
+
+    it("honors an explicit instructor even when they are last in a co-taught section", async () => {
+        stubFetch({
+            "coursedocs/courses/nlogon/": `<strong>1 courses found.</strong><table id="results_table"><tbody>
+                <tr><td>2025 Fall</td><td>C S 439</td><td>54935</td><td>Systems</td>
+                <td>Ahmed Gheith<br/>E Elnozahy<br/>Zzyzx Qwerty<br/>Alison Norman</td></tr>
+            </tbody></table>`,
+        });
+        const result = await overview({ ...CS439, name: "Alison Norman" });
+        expect(result.professors.map((professor) => professor.instructor)).toEqual([
+            "Alison Norman",
+        ]);
+        expect(result.gradeDistributions.map((grade) => grade.instructor)).toEqual([
+            "Alison Norman",
+        ]);
+        expect(result.totalGradePairs).toBe(1);
+    });
+
+    it("caps course/instructor pairs and provides a narrowing instruction", async () => {
+        const rows = Array.from(
+            { length: 8 },
+            (_, index) =>
+                `<tr><td>2025 Fall</td><td>C S ${310 + index}</td><td>${54000 + index}</td><td>Course</td><td>Ahmed Gheith</td></tr>`,
+        ).join("");
+        stubFetch({
+            "coursedocs/courses/nlogon/": `<strong>8 courses found.</strong><table id="results_table"><tbody>${rows}</tbody></table>`,
+        });
+        const result = await overview({ name: "Ahmed Gheith" });
+        expect(result.totalGradePairs).toBe(8);
+        expect(result.gradeDistributions).toHaveLength(6);
+        expect(result.notes).toContain(
+            "Grades shown for 6 of 8 course/instructor pairs; add course or instructor filters.",
+        );
+        expect(result.needsInput).toBe(true);
+        expect(result.ask).toContain("Narrow");
     });
 });
 

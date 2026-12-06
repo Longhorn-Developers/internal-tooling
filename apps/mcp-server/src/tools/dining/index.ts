@@ -1,5 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import { guard, textWith } from "../../shared";
 
 import {
     AVOID_INGREDIENTS,
@@ -48,28 +49,6 @@ const codes = (list: string[] | undefined, field: string) => {
 };
 
 const text = (body: string) => ({ content: [{ type: "text" as const, text: body }] });
-
-/** Text plus the same answer as data, for clients that would rather not parse prose. */
-const textWith = <T>(body: string, structuredContent: T) => ({
-    content: [{ type: "text" as const, text: body }],
-    structuredContent,
-});
-
-/** Tool handlers answer with a readable message instead of throwing at the client. */
-const guard =
-    <A>(
-        run: (args: A) => Promise<{ content: { type: "text"; text: string }[]; isError?: boolean }>,
-    ) =>
-    async (args: A) => {
-        try {
-            return await run(args);
-        } catch (error) {
-            return {
-                content: [{ type: "text" as const, text: (error as Error).message }],
-                isError: true,
-            };
-        }
-    };
 
 function cap<T>(rows: T[], limit: number, render: (row: T) => string): string {
     const shown = rows.slice(0, limit).map(render).join("\n");
@@ -952,22 +931,28 @@ ${withheld} item(s) are not listed: their labels could not all be read in one re
                     return textWith(
                         `Nothing ${asked ? `on ${asked}` : `from today through ${window.dates[window.dates.length - 1]}`} ` +
                             `(at ${location ?? window.locations.join(", ")}` +
-                            `${diet?.length ? `, tagged ${diet.join(", ")}` : ""}` +
-                            `${exclude?.length ? `, without ${exclude.map(spellCode).join(", ")}` : ""}` +
-                            `${contains?.length ? `, containing ${contains.map((k) => AVOID_INGREDIENTS[k]?.label ?? k).join(", ")}` : ""}` +
+                            (diet?.length ? `, tagged ${diet.join(", ")}` : "") +
+                            (exclude?.length
+                                ? `, without ${exclude.map(spellCode).join(", ")}`
+                                : "") +
+                            (contains?.length
+                                ? `, containing ${contains.map((k) => AVOID_INGREDIENTS[k]?.label ?? k).join(", ")}`
+                                : "") +
                             `) matches "${query}".` +
-                            `${date ? "" : " Days earlier in the published week are not searched unless you ask for one by date."}` +
-                            `${location ? " Only that location was searched." : ""}` +
-                            `${diet?.length ? " The dietary filter may be what emptied this; try without it." : ""}` +
+                            (date
+                                ? ""
+                                : " Days earlier in the published week are not searched unless you ask for one by date.") +
+                            (location ? " Only that location was searched." : "") +
+                            (diet?.length
+                                ? " The dietary filter may be what emptied this; try without it."
+                                : "") +
                             // Saying nothing matches the query when a filter did
                             // the emptying is a false statement about the menu:
                             // "cookies without nuts, milk or wheat" reported no
                             // cookies at all, with ten on the week's menu.
-                            `${
-                                exclude?.length || contains?.length
-                                    ? ` The name may match items that the ${exclude?.length ? "exclusion" : "ingredient filter"} then removed; try the query on its own.`
-                                    : ""
-                            }` +
+                            (exclude?.length || contains?.length
+                                ? ` The name may match items that the ${exclude?.length ? "exclusion" : "ingredient filter"} then removed; try the query on its own.`
+                                : "") +
                             ` This matches item and station names; for what is in a dish, ` +
                             `pass contains (${AVOID_KEYS}). The feed carries no drinks at all, so a ` +
                             `miss here does not mean UT never serves it.`,
@@ -998,7 +983,9 @@ ${withheld} item(s) are not listed: their labels could not all be read in one re
                 });
                 return textWith(
                     `${hits.length} match(es) for "${query}"` +
-                        `${date ? "" : " from today onwards (earlier days in the published week are not searched)"}` +
+                        (date
+                            ? ""
+                            : " from today onwards (earlier days in the published week are not searched)") +
                         `, today first:\n\n${body}\n\n` +
                         (loose
                             ? `${loose} of the rows shown are marked [loose]: the query appears inside ` +

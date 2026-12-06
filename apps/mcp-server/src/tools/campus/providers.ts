@@ -1,4 +1,4 @@
-import { cached, decode, getJson, getText, text } from "../../shared.ts";
+import { cached, decode, getJson, getText, text, UpstreamError } from "../../shared.ts";
 import {
     austinInstant,
     buildEvent,
@@ -7,10 +7,11 @@ import {
     type CampusEvent,
     type EventSource,
     type VenueType,
+    type SourceCoverage,
 } from "./extract.ts";
 import { CS_SOURCE, getCsCalendar } from "./cs.ts";
 
-const CACHE_VERSION = 3; // 2 stored searchText without the scope break // 1 stored events before venue, cost and series keys
+const CACHE_VERSION = 4;
 /** Six hours. These are hand-edited department calendars, not live feeds. */
 const TTL_SECONDS = 21_600;
 
@@ -89,7 +90,14 @@ function lawDescription(raw: string): string | null {
 
 async function lawEvents(): Promise<CampusEvent[]> {
     return cached(`law:v${CACHE_VERSION}`, TTL_SECONDS, async () => {
-        const body = await getText("https://law.utexas.edu/calendar/feed/ics/", TTL_SECONDS);
+        const body = await getText(
+            "https://law.utexas.edu/calendar/feed/ics/",
+            TTL_SECONDS,
+            AbortSignal.timeout(10_000),
+        );
+        if (!body.includes("BEGIN:VCALENDAR") || !body.includes("END:VCALENDAR")) {
+            throw new UpstreamError("Law calendar returned no recognizable ICS calendar.");
+        }
         return parseIcs(body, LAW_SOURCE, "School of Law");
     });
 }
@@ -131,9 +139,10 @@ export function parseLiveWhale(payload: unknown): CampusEvent[] {
     if (!Array.isArray(rows)) return [];
     const out: CampusEvent[] = [];
     for (const row of rows) {
-        const start = row.date_iso?.trim();
-        const title = row.title?.trim();
-        if (!start || !title) continue;
+        if (!row || typeof row !== "object") continue;
+        const start = typeof row.date_iso === "string" ? row.date_iso.trim() : "";
+        const title = typeof row.title === "string" ? row.title.trim() : "";
+        if (!Number.isFinite(Date.parse(start)) || !title) continue;
         const clean = decode(title);
         out.push(
             buildEvent({
@@ -163,20 +172,60 @@ export function parseLiveWhale(payload: unknown): CampusEvent[] {
 /** Pages until the feed runs out, up to MAX_PAGES. */
 const MAX_PAGES = 3;
 
-async function mccombsEvents(): Promise<CampusEvent[]> {
-    return cached(`mccombs:v${CACHE_VERSION}`, TTL_SECONDS, async () => {
-        const out: CampusEvent[] = [];
-        for (let page = 1; page <= MAX_PAGES; page++) {
-            const payload = await getJson<{ meta?: { total_pages?: number } }>(
-                `https://${MCCOMBS_SOURCE}/live/json/events?per_page=100&page=${page}`,
-                TTL_SECONDS,
-            );
-            const rows = parseLiveWhale(payload);
-            out.push(...rows);
-            if (!rows.length || page >= (payload?.meta?.total_pages ?? 1)) break;
-        }
-        return out;
-    });
+interface ProviderResult {
+    events: CampusEvent[];
+    notes: string[];
+}
+
+async function mccombsEvents(): Promise<ProviderResult> {
+    return cached(
+        `mccombs:v${CACHE_VERSION}`,
+        TTL_SECONDS,
+        async () => {
+            const out: CampusEvent[] = [];
+            const notes: string[] = [];
+            for (let page = 1; page <= MAX_PAGES; page++) {
+                try {
+                    const payload = await getJson<{
+                        meta?: { total_pages?: number };
+                        data?: unknown[];
+                    }>(
+                        `https://${MCCOMBS_SOURCE}/live/json/events?per_page=100&page=${page}`,
+                        TTL_SECONDS,
+                        AbortSignal.timeout(10_000),
+                    );
+                    if (!payload || !Array.isArray(payload.data))
+                        throw new UpstreamError("McCombs calendar returned no event list.");
+                    const rows = parseLiveWhale(payload);
+                    if (payload.data.length && !rows.length)
+                        throw new UpstreamError("McCombs event rows changed shape.");
+                    if (rows.length < payload.data.length)
+                        notes.push("Some McCombs event rows were unreadable and were skipped.");
+                    out.push(...rows);
+                    const totalPages = payload.meta?.total_pages;
+                    if (
+                        !rows.length ||
+                        (typeof totalPages === "number"
+                            ? page >= totalPages
+                            : payload.data.length < 100)
+                    )
+                        break;
+                    if (page === MAX_PAGES)
+                        notes.push(
+                            `McCombs reached its ${MAX_PAGES}-page read limit; later events may be missing.`,
+                        );
+                } catch (error) {
+                    if (!out.length) throw error;
+                    notes.push(
+                        `McCombs page ${page} failed; earlier pages are retained. Retry for complete coverage.`,
+                    );
+                    break;
+                }
+            }
+            return { events: out, notes };
+        },
+        (result) => (result.notes.length ? 30 : TTL_SECONDS),
+    );
 }
 
 // ------------------------------------------- cockrell, WordPress REST
@@ -200,9 +249,12 @@ export function parseWordPress(payload: unknown): CampusEvent[] {
     if (!Array.isArray(rows)) return [];
     const out: CampusEvent[] = [];
     for (const row of rows) {
+        if (!row || typeof row !== "object") continue;
         const meta = row.meta ?? {};
         const day = metaString(meta["cockrell_event_date"]);
-        const title = decode(row.title?.rendered ?? "").trim();
+        const title = decode(
+            typeof row.title?.rendered === "string" ? row.title.rendered : "",
+        ).trim();
         if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || !title) continue;
         const clock = (value: unknown): [number, number] | null => {
             const m = /^(\d{1,2}):(\d{2})\s*(am|pm)$/i.exec(metaString(value));
@@ -245,21 +297,47 @@ export function parseWordPress(payload: unknown): CampusEvent[] {
     return out;
 }
 
-async function cockrellEvents(): Promise<CampusEvent[]> {
-    return cached(`cockrell:v${CACHE_VERSION}`, TTL_SECONDS, async () => {
-        const out: CampusEvent[] = [];
-        // WordPress reports the page count in a header, which `getJson` does not surface, so a full
-        // page is taken as a hint there may be another.
-        for (let page = 1; page <= MAX_PAGES; page++) {
-            const rows = await getJson<unknown[]>(
-                `https://${COCKRELL_SOURCE}/wp-json/wp/v2/event?per_page=100&page=${page}`,
-                TTL_SECONDS,
-            );
-            out.push(...parseWordPress(rows));
-            if (!Array.isArray(rows) || rows.length < 100) break;
-        }
-        return out;
-    });
+async function cockrellEvents(): Promise<ProviderResult> {
+    return cached(
+        `cockrell:v${CACHE_VERSION}`,
+        TTL_SECONDS,
+        async () => {
+            const out: CampusEvent[] = [];
+            const notes: string[] = [];
+            // WordPress reports the page count in a header, which `getJson` does not surface, so a full
+            // page is taken as a hint there may be another.
+            for (let page = 1; page <= MAX_PAGES; page++) {
+                try {
+                    const rows = await getJson<unknown[]>(
+                        `https://${COCKRELL_SOURCE}/wp-json/wp/v2/event?per_page=100&page=${page}`,
+                        TTL_SECONDS,
+                        AbortSignal.timeout(10_000),
+                    );
+                    if (!Array.isArray(rows))
+                        throw new UpstreamError("Cockrell calendar returned no event list.");
+                    const parsed = parseWordPress(rows);
+                    if (rows.length && !parsed.length)
+                        throw new UpstreamError("Cockrell event rows changed shape.");
+                    if (parsed.length < rows.length)
+                        notes.push("Some Cockrell event rows were unreadable and were skipped.");
+                    out.push(...parsed);
+                    if (!Array.isArray(rows) || rows.length < 100) break;
+                    if (page === MAX_PAGES)
+                        notes.push(
+                            `Cockrell reached its ${MAX_PAGES}-page read limit; later events may be missing.`,
+                        );
+                } catch (error) {
+                    if (!out.length) throw error;
+                    notes.push(
+                        `Cockrell page ${page} failed; earlier pages are retained. Retry for complete coverage.`,
+                    );
+                    break;
+                }
+            }
+            return { events: out, notes };
+        },
+        (result) => (result.notes.length ? 30 : TTL_SECONDS),
+    );
 }
 
 // ------------------------------------------------------------------ registry
@@ -268,11 +346,12 @@ export interface DepartmentResult {
     events: CampusEvent[];
     /** Sources that did not answer, so the answer can say what is missing. */
     failed: string[];
+    sources: SourceCoverage[];
 }
 
 /** Every departmental calendar, each settled on its own. */
 export async function getDepartmentCalendars(now: Date, days: number): Promise<DepartmentResult> {
-    const sources: { id: string; run: () => Promise<CampusEvent[]> }[] = [
+    const sources: { id: EventSource; run: () => Promise<ProviderResult> }[] = [
         {
             id: CS_SOURCE,
             run: async () => {
@@ -280,20 +359,45 @@ export async function getDepartmentCalendars(now: Date, days: number): Promise<D
                 if (result.failed.length && !result.events.length) {
                     throw new Error(`no month answered: ${result.failed.join(", ")}`);
                 }
-                return result.events;
+                return {
+                    events: result.events,
+                    notes: [
+                        ...result.notes,
+                        ...(result.failed.length
+                            ? [
+                                  `CS months not loaded: ${result.failed.join(", ")}. Retry; coverage is incomplete.`,
+                              ]
+                            : []),
+                    ],
+                };
             },
         },
-        { id: LAW_SOURCE, run: lawEvents },
+        { id: LAW_SOURCE, run: async () => ({ events: await lawEvents(), notes: [] }) },
         { id: MCCOMBS_SOURCE, run: mccombsEvents },
         { id: COCKRELL_SOURCE, run: cockrellEvents },
     ];
     const settled = await Promise.allSettled(sources.map((s) => s.run()));
     const events: CampusEvent[] = [];
     const failed: string[] = [];
+    const coverage: SourceCoverage[] = [];
     settled.forEach((result, i) => {
-        if (result.status === "fulfilled") events.push(...result.value);
-        else failed.push(sources[i]!.id);
+        const source = sources[i]!.id;
+        if (result.status === "fulfilled") {
+            events.push(...result.value.events);
+            coverage.push({
+                source,
+                status: result.value.notes.length ? "partial" : "complete",
+                notes: result.value.notes,
+            });
+        } else {
+            failed.push(source);
+            coverage.push({
+                source,
+                status: "lookup_failed",
+                notes: [`${source} did not answer; retry the lookup.`],
+            });
+        }
     });
     // No sort here: index.ts sorts the merged list, which is the only order a caller sees.
-    return { events, failed };
+    return { events, failed, sources: coverage };
 }

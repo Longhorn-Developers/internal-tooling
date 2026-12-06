@@ -1193,7 +1193,8 @@ describe("find_events", () => {
         resetCache();
         stubFetch({ "calendar.utexas.edu": 503 });
         const result = await call("find_events", { when: "today" });
-        expect(result.isError).toBe(true);
+        expect(result.isError).toBeFalsy();
+        expect(result.structuredContent).toMatchObject({ status: "partial" });
         expect(result.content[0]?.text).toContain("calendar.utexas.edu");
     });
 
@@ -1202,8 +1203,9 @@ describe("find_events", () => {
         resetCache();
         stubFetch({ "calendar.utexas.edu": "<html>maintenance</html>" });
         const result = await call("find_events", { when: "today" });
-        expect(result.isError).toBe(true);
-        expect(result.content[0]?.text).toContain("not JSON");
+        expect(result.isError).toBeFalsy();
+        expect(result.structuredContent).toMatchObject({ status: "partial" });
+        expect(result.content[0]?.text).toContain("calendar.utexas.edu did not answer");
     });
 
     it("explains malformed upstream data instead of leaking a TypeError", async () => {
@@ -1221,10 +1223,11 @@ describe("find_events", () => {
             resetCache();
             stubFetch({ "calendar.utexas.edu": body });
             const result = await call("find_events", { when: "today" });
-            expect(result.isError).toBe(true);
+            expect(result.isError).toBeFalsy();
+            expect(result.structuredContent).toMatchObject({ status: "partial" });
             const text = result.content[0]?.text ?? "";
             expect(text).not.toMatch(LEAKS);
-            expect(text).toContain("UT's calendar");
+            expect(text).toContain("calendar.utexas.edu did not answer");
         }
 
         // A bad row inside a good list is skipped, not fatal: one malformed entry should not cost

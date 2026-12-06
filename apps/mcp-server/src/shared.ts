@@ -7,11 +7,33 @@ export async function fetchPage(url: string, init?: RequestInit): Promise<string
 }
 
 export function jsonResponse(value: Record<string, unknown>) {
-    return {
-        content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }],
-        structuredContent: value,
-    };
+    return textWith(JSON.stringify(value, null, 2), value);
 }
+
+/** Readable text and structured data must describe the same result. */
+export const textWith = <T>(body: string, structuredContent: T) => ({
+    content: [{ type: "text" as const, text: body }],
+    structuredContent,
+});
+
+/** Return actionable tool errors without leaking a raw exception to the MCP client. */
+export const guard =
+    <A, R>(run: (args: A) => Promise<R>) =>
+    async (args: A) => {
+        try {
+            return await run(args);
+        } catch (error) {
+            return {
+                content: [
+                    {
+                        type: "text" as const,
+                        text: error instanceof Error ? error.message : String(error),
+                    },
+                ],
+                isError: true as const,
+            };
+        }
+    };
 
 export function trimmed(value: string | undefined): string | null {
     return value?.trim() || null;
@@ -257,17 +279,42 @@ export const cacheStats = () => ({ entries: memo.size, failures: failures.size, 
 
 export class UpstreamError extends Error {}
 
-async function get(url: string, ttlSeconds: number, accept: string): Promise<Response> {
+/** Validate source data without returning a raw validation dump to an LLM. */
+export function parseUpstream<T>(
+    schema: { safeParse: (value: unknown) => { success: true; data: T } | { success: false } },
+    value: unknown,
+    source: string,
+): T {
+    const parsed = schema.safeParse(value);
+    if (!parsed.success)
+        throw new UpstreamError(
+            `${source} response changed shape. Retry or open the source page; this is not an empty result.`,
+        );
+    return parsed.data;
+}
+
+async function get(
+    url: string,
+    ttlSeconds: number,
+    accept: string,
+    signal?: AbortSignal,
+): Promise<Response> {
     let res: Response;
     try {
         res = await fetch(url, {
             headers: { "User-Agent": UA, Accept: accept },
             cf: { cacheTtl: ttlSeconds, cacheEverything: true },
+            signal,
         } as RequestInit);
     } catch (e) {
-        throw new UpstreamError(`Could not reach ${new URL(url).host}: ${(e as Error).message}`);
+        throw new UpstreamError(
+            `Could not reach ${new URL(url).host}: ${e instanceof Error ? e.message : String(e)}`,
+        );
     }
-    if (!res.ok) throw new UpstreamError(`${new URL(url).host} returned HTTP ${res.status}`);
+    if (!res.ok) {
+        await res.body?.cancel();
+        throw new UpstreamError(`${new URL(url).host} returned HTTP ${res.status}`);
+    }
     if (res.url.includes("login.utexas.edu"))
         throw new UpstreamError(`${url} now requires a UT EID login`);
     return res;
@@ -281,17 +328,21 @@ function looksLikeLogin(body: string): boolean {
     );
 }
 
-export async function getText(url: string, ttlSeconds = 600): Promise<string> {
+export async function getText(
+    url: string,
+    ttlSeconds = 600,
+    signal?: AbortSignal,
+): Promise<string> {
     const body = await (
-        await get(url, ttlSeconds, "text/html,application/json;q=0.9,*/*;q=0.8")
+        await get(url, ttlSeconds, "text/html,application/json;q=0.9,*/*;q=0.8", signal)
     ).text();
     if (looksLikeLogin(body)) throw new UpstreamError(`${url} now requires a UT EID login`);
     return body;
 }
 
 /** `getText` plus a guarded parse. */
-export async function getJson<T>(url: string, ttlSeconds = 600): Promise<T> {
-    const body = await getText(url, ttlSeconds);
+export async function getJson<T>(url: string, ttlSeconds = 600, signal?: AbortSignal): Promise<T> {
+    const body = await getText(url, ttlSeconds, signal);
     try {
         return JSON.parse(body) as T;
     } catch {

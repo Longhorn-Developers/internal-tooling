@@ -1,4 +1,4 @@
-import { cached, decode, getText, text } from "../../shared.ts";
+import { cached, decode, getText, text, UpstreamError } from "../../shared.ts";
 import { austinNow } from "../dining/extract.ts";
 import { buildEvent, hashId, type CampusEvent } from "./extract.ts";
 
@@ -141,6 +141,7 @@ export interface CsResult {
     events: CampusEvent[];
     /** Months that could not be read, so the answer can say so. */
     failed: string[];
+    notes: string[];
 }
 
 /** Every CS event in the window, with whichever months answered. */
@@ -151,16 +152,31 @@ export async function getCsCalendar(now: Date, days: number): Promise<CsResult> 
     // `descriptions.get` throw, took the whole CS source down with it, and left
     // only a "did not answer" note. It worked exactly once per TTL, so a cold
     // check passed and every call after it returned nothing.
-    const pairs = await cached(`cs:v${CACHE_VERSION}:descriptions`, TTL_SECONDS, async () =>
-        parseFeedDescriptions(await getText(`${BASE}/events/rss`, TTL_SECONDS)),
-    ).catch((): [string, string][] => []);
+    const notes: string[] = [];
+    const pairs = await cached(`cs:v${CACHE_VERSION}:descriptions`, TTL_SECONDS, async () => {
+        const xml = await getText(`${BASE}/events/rss`, TTL_SECONDS, AbortSignal.timeout(10_000));
+        if (!/<rss\b/i.test(xml)) throw new UpstreamError("CS descriptions returned no RSS feed.");
+        return parseFeedDescriptions(xml);
+    }).catch((): [string, string][] => {
+        notes.push(
+            "CS descriptions did not load; keyword and free-food searches may miss events. Retry the lookup.",
+        );
+        return [];
+    });
     const descriptions = new Map(pairs);
 
     const settled = await Promise.allSettled(
         months.map((month) =>
-            cached(`cs:v${CACHE_VERSION}:${month}`, TTL_SECONDS, async () =>
-                parseMonth(await getText(`${BASE}/events/month/${month}`, TTL_SECONDS)),
-            ),
+            cached(`cs:v${CACHE_VERSION}:${month}`, TTL_SECONDS, async () => {
+                const html = await getText(
+                    `${BASE}/events/month/${month}`,
+                    TTL_SECONDS,
+                    AbortSignal.timeout(10_000),
+                );
+                if (!/calendar|date-nav|view-empty/i.test(html))
+                    throw new UpstreamError("CS calendar returned no recognizable month view.");
+                return parseMonth(html);
+            }),
         ),
     );
 
@@ -173,5 +189,5 @@ export async function getCsCalendar(now: Date, days: number): Promise<CsResult> 
             failed.push(months[i]!);
         }
     });
-    return { events, failed };
+    return { events, failed, notes };
 }

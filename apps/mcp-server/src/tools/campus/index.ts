@@ -1,5 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import { guard, textWith } from "../../shared.ts";
 
 import { austinNow } from "../dining/extract.ts";
 import {
@@ -27,27 +28,6 @@ import {
     onCampus,
     type EventFilters,
 } from "./extract.ts";
-
-const textWith = <T>(body: string, structuredContent: T) => ({
-    content: [{ type: "text" as const, text: body }],
-    structuredContent,
-});
-
-/** Answer with a readable message instead of throwing at the client. */
-const guard =
-    <A>(
-        run: (args: A) => Promise<{ content: { type: "text"; text: string }[]; isError?: boolean }>,
-    ) =>
-    async (args: A) => {
-        try {
-            return await run(args);
-        } catch (error) {
-            return {
-                content: [{ type: "text" as const, text: (error as Error).message }],
-                isError: true,
-            };
-        }
-    };
 
 const MAX_ROWS = 40;
 const DEFAULT_ROWS = 15;
@@ -97,6 +77,15 @@ const LOCATION_OUTPUT = z.object({
 });
 
 const EVENTS_OUTPUT = z.object({
+    status: z.enum(["available", "partial", "not_found"]),
+    sources: z.array(
+        z.object({
+            source: z.string(),
+            status: z.enum(["complete", "partial", "lookup_failed"]),
+            notes: z.array(z.string()),
+        }),
+    ),
+    queryMatch: z.enum(["strict", "prefix_fallback"]),
     window: z.object({ from: z.string(), to: z.string(), timezone: z.string() }),
     matched: z.number(),
     shown: z.number(),
@@ -132,7 +121,12 @@ const EVENTS_OUTPUT = z.object({
             freeAdmission: z.boolean(),
             mentionsFreeFood: z.boolean(),
             /** null when there is no location to judge from. */
-            onCampus: z.boolean().nullable(),
+            onCampus: z
+                .boolean()
+                .nullable()
+                .describe(
+                    "Austin-area/road-game heuristic, not a campus property-boundary check. null means unknown.",
+                ),
             /** Days in the window this runs on. >1 is an exhibition or a series. */
             occurrences: z.number(),
             /** Start of its last occurrence in the window, when it runs more than once. */
@@ -401,6 +395,7 @@ export function registerCampusTools(server: McpServer) {
         "resolve_ut_location",
         {
             title: "Resolve a UT campus location",
+            annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
             description:
                 "Turn a UT building code, room reference or nickname into a name, address and " +
                 'coordinates. Handles what students actually write: "GSB 2.126", "WEL 2.224", ' +
@@ -531,6 +526,7 @@ export function registerCampusTools(server: McpServer) {
         "find_events",
         {
             title: "Find UT campus events",
+            annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
             description:
                 "Find events happening at UT Austin from the university's central calendar. " +
                 "Filter by when, by interest category, by who it is for, by department, by " +
@@ -770,18 +766,53 @@ export function registerCampusTools(server: McpServer) {
                     ),
                     getDepartmentCalendars(now, days),
                 ]);
-                // The central calendar is the only one whose failure is fatal: without it there is
-                // no answer worth giving.
-                if (!central.ok) throw central.reason;
+                if (
+                    !central.ok &&
+                    departments.sources.every((source) => source.status === "lookup_failed")
+                ) {
+                    throw new Error(
+                        "All five calendars failed to load. Retry; this does not mean there are no events.",
+                    );
+                }
                 // `getDepartmentCalendars` settles every source internally, so it resolves even
                 // when all of them fail; the fallback that used to sit here was unreachable.
                 const extra = departments;
+                const centralValue = central.ok
+                    ? central.value
+                    : {
+                          events: [],
+                          truncated: false,
+                          failedPages: [],
+                      };
+                const centralNotes = !central.ok
+                    ? [
+                          "calendar.utexas.edu did not answer; central-calendar events are missing. Retry the lookup.",
+                      ]
+                    : central.value.failedPages.length
+                      ? [
+                            `Central calendar pages ${central.value.failedPages.join(", ")} failed; retrieved pages are retained. Retry for complete coverage.`,
+                        ]
+                      : central.value.truncated
+                        ? ["Central calendar reached its page limit; later events may be missing."]
+                        : [];
+                const sources = [
+                    {
+                        source: "calendar.utexas.edu",
+                        status: !central.ok
+                            ? ("lookup_failed" as const)
+                            : centralNotes.length
+                              ? ("partial" as const)
+                              : ("complete" as const),
+                        notes: centralNotes,
+                    },
+                    ...extra.sources,
+                ];
                 const calendar = {
-                    ...central.value,
+                    ...centralValue,
                     // byStart compares INSTANTS. Sources write the same moment as "...Z" or
                     // "...-06:00", and a string compare put Law and Cockrell rows six hours out of
                     // place.
-                    events: [...central.value.events, ...extra.events].sort(byStart),
+                    events: [...centralValue.events, ...extra.events].sort(byStart),
                 };
                 const sourceNote = extra.failed.length
                     ? `${extra.failed.join(", ")} did not answer, so some events are missing here.`
@@ -834,6 +865,12 @@ export function registerCampusTools(server: McpServer) {
                     );
                 }
                 if (sourceNote) notes.push(sourceNote);
+                notes.push(
+                    ...centralNotes,
+                    ...extra.sources
+                        .filter((source) => source.status === "partial")
+                        .flatMap((source) => source.notes),
+                );
 
                 const needsWindowCount = Boolean(input.department) || venues.length > 0;
                 const inWindowAll = needsWindowCount
@@ -1208,7 +1245,7 @@ export function registerCampusTools(server: McpServer) {
                           ...notes.map((note) => `\nNOTE: ${note}`),
                       ].join("\n")
                     : [
-                          `Nothing on UT's calendar ${window.label}` +
+                          `No matching events in the retrieved calendars ${window.label}` +
                               (anchor ? ` within ${radius} m of ${anchor.code}` : "") +
                               ".",
                           // Counted in the window and collapsed to one row per event.
@@ -1224,6 +1261,13 @@ export function registerCampusTools(server: McpServer) {
                       ].join("\n");
 
                 return textWith(body, {
+                    status: sources.some((source) => source.status !== "complete")
+                        ? "partial"
+                        : matched.length
+                          ? "available"
+                          : "not_found",
+                    sources,
+                    queryMatch: looseNote && series.length ? "prefix_fallback" : "strict",
                     window: {
                         from: window.from.toISOString(),
                         to: window.to.toISOString(),

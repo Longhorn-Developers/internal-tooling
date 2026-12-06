@@ -1,7 +1,9 @@
 // Reads the HornsLink org directory. The detail endpoint's `primaryContact` -- a
 // named student, their email and photo -- is dropped and never reaches a response.
 
-import { cached, getJson, norm, text } from "../../shared.ts";
+import { z } from "zod";
+import { cached, getJson, norm, parseUpstream, text, UpstreamError } from "../../shared.ts";
+import { resolveBuilding } from "../campus/buildings.ts";
 import {
     allOrgsUrl,
     orgDetailUrl,
@@ -9,10 +11,11 @@ import {
     orgImageUrl,
     orgProfileUrl,
     orgSearchUrl,
+    DIRECTORY_PAGE_SIZE,
 } from "./urls.ts";
 
 /** Bump on any shape change: the CF cache outlives a deploy. */
-const CACHE_VERSION = 2;
+const CACHE_VERSION = 3;
 
 /** The directory is edited by hand and changes on the order of weeks. */
 const DIRECTORY_TTL_SECONDS = 21_600; // 6 hours
@@ -38,7 +41,7 @@ export interface OrgContact {
     linkedin: string | null;
     youtube: string | null;
     /** Whether HornsLink is accepting join requests through the site. */
-    acceptingJoinRequests: boolean;
+    acceptingJoinRequests: boolean | null;
     /** e.g. "Registered Student Organizations", "Sport Clubs". */
     organizationType: string | null;
 }
@@ -48,6 +51,11 @@ export interface OrgEvent {
     startsOn: string;
     location: string | null;
     rsvpTotal: number;
+    url: string | null;
+    endsOn: string | null;
+    buildingCode: string | null;
+    latitude: number | null;
+    longitude: number | null;
 }
 
 /** The 14 categories HornsLink publishes, 2026-11-14. */
@@ -159,6 +167,22 @@ interface RawSearchRow {
     Visibility?: string | null;
 }
 
+const rawOrgSchema = z.object({
+    Id: z.string().optional(),
+    Name: z.string().optional(),
+    WebsiteKey: z.string().nullable().optional(),
+    Summary: z.string().nullable().optional(),
+    Description: z.string().nullable().optional(),
+    ProfilePicture: z.string().nullable().optional(),
+    CategoryNames: z.array(z.string()).nullable().optional(),
+    Status: z.string().nullable().optional(),
+    Visibility: z.string().nullable().optional(),
+});
+const directorySchema = z.object({
+    value: z.array(rawOrgSchema),
+    "@odata.count": z.number().int().nonnegative().optional(),
+});
+
 /** Needs an id and a website key, which is what builds the profile link. */
 function toOrg(raw: RawSearchRow): Org | null {
     const id = raw.Id?.trim();
@@ -193,6 +217,7 @@ export interface OrgSearch {
     /** What upstream says matches, which is NOT how many were returned. */
     total: number;
     rows: Org[];
+    truncated: boolean;
 }
 
 /** Relevance-ranked, upstream. Used whenever the caller gave words to match. */
@@ -201,9 +226,14 @@ export async function searchOrgs(query: string, top: number): Promise<OrgSearch>
         `orgs:v${CACHE_VERSION}:q:${query.toLowerCase()}:${top}`,
         SEARCH_TTL_SECONDS,
         async () => {
-            const parsed = await getJson<{ "@odata.count"?: number; value?: RawSearchRow[] }>(
-                orgSearchUrl({ query, top }),
-                SEARCH_TTL_SECONDS,
+            const parsed = parseUpstream(
+                directorySchema,
+                await getJson(
+                    orgSearchUrl({ query, top }),
+                    SEARCH_TTL_SECONDS,
+                    AbortSignal.timeout(10_000),
+                ),
+                "HornsLink search",
             );
             const rows = parseOrgs(parsed);
             return {
@@ -212,6 +242,9 @@ export async function searchOrgs(query: string, top: number): Promise<OrgSearch>
                         ? parsed["@odata.count"]
                         : rows.length,
                 rows,
+                truncated:
+                    (parsed["@odata.count"] ?? parsed.value.length) > parsed.value.length ||
+                    (parsed["@odata.count"] === undefined && parsed.value.length >= top),
             };
         },
     );
@@ -219,18 +252,40 @@ export async function searchOrgs(query: string, top: number): Promise<OrgSearch>
 
 /** The whole directory, for category browsing. One 1.8 MB request per TTL. */
 export async function allOrgs(): Promise<Org[]> {
-    return cached(`orgs:v${CACHE_VERSION}:all`, DIRECTORY_TTL_SECONDS, async () =>
-        parseOrgs(await getJson<{ value?: RawSearchRow[] }>(allOrgsUrl(), DIRECTORY_TTL_SECONDS)),
-    );
+    return (await directoryOrgs()).rows;
+}
+
+export async function directoryOrgs(): Promise<OrgSearch> {
+    return cached(`orgs:v${CACHE_VERSION}:all`, DIRECTORY_TTL_SECONDS, async () => {
+        const parsed = parseUpstream(
+            directorySchema,
+            await getJson(allOrgsUrl(), DIRECTORY_TTL_SECONDS, AbortSignal.timeout(10_000)),
+            "HornsLink directory",
+        );
+        return {
+            rows: parseOrgs(parsed),
+            total: parsed["@odata.count"] ?? parsed.value.length,
+            truncated:
+                (parsed["@odata.count"] ?? parsed.value.length) > parsed.value.length ||
+                (parsed["@odata.count"] === undefined &&
+                    parsed.value.length >= DIRECTORY_PAGE_SIZE),
+        };
+    });
 }
 
 interface RawDetail {
     email?: string | null;
-    showJoin?: boolean;
+    showJoin?: boolean | null;
     organizationType?: { name?: string | null } | null;
     socialMedia?: Record<string, string | null> | null;
 }
 
+const detailSchema = z.object({
+    email: z.string().nullable().optional(),
+    showJoin: z.boolean().nullable().optional(),
+    organizationType: z.object({ name: z.string().nullable().optional() }).nullable().optional(),
+    socialMedia: z.record(z.string(), z.string().nullable()).nullable().optional(),
+});
 const link = (value: string | null | undefined): string | null => value?.trim() || null;
 
 export async function orgDetail(websiteKey: string): Promise<OrgContact> {
@@ -238,7 +293,24 @@ export async function orgDetail(websiteKey: string): Promise<OrgContact> {
         `orgs:v${CACHE_VERSION}:detail:${websiteKey}`,
         DIRECTORY_TTL_SECONDS,
         async () => {
-            const raw = await getJson<RawDetail>(orgDetailUrl(websiteKey), DIRECTORY_TTL_SECONDS);
+            const payload = await getJson<RawDetail>(
+                orgDetailUrl(websiteKey),
+                DIRECTORY_TTL_SECONDS,
+                AbortSignal.timeout(10_000),
+            );
+            if (
+                !payload ||
+                !(
+                    "showJoin" in payload ||
+                    "organizationType" in payload ||
+                    "socialMedia" in payload
+                )
+            ) {
+                throw new UpstreamError(
+                    "HornsLink organization details changed shape; retry or open the profile page.",
+                );
+            }
+            const raw = parseUpstream(detailSchema, payload, "HornsLink organization details");
             const social = raw.socialMedia ?? {};
             // Not read: raw.primaryContact (a named student, personal email) and raw.contactInfo
             // (street address, phone).
@@ -248,7 +320,7 @@ export async function orgDetail(websiteKey: string): Promise<OrgContact> {
                 instagram: link(social.InstagramUrl),
                 linkedin: link(social.LinkedInUrl),
                 youtube: link(social.YoutubeUrl),
-                acceptingJoinRequests: raw.showJoin === true,
+                acceptingJoinRequests: raw.showJoin ?? null,
                 organizationType: link(raw.organizationType?.name),
             };
         },
@@ -260,6 +332,8 @@ interface RawEvent {
     startsOn?: string;
     location?: string | null;
     rsvpTotal?: number | null;
+    id?: string | number;
+    endsOn?: string | null;
 }
 
 export async function orgEvents(
@@ -267,26 +341,52 @@ export async function orgEvents(
     nowIso: string,
     take: number,
 ): Promise<OrgEvent[]> {
-    return cached(
+    const rows = await cached(
         `orgs:v${CACHE_VERSION}:events:${organizationId}:${take}`,
         EVENTS_TTL_SECONDS,
         async () => {
             const parsed = await getJson<{ value?: RawEvent[] }>(
-                orgEventsUrl(organizationId, nowIso, take),
+                orgEventsUrl(organizationId, nowIso, take * 3),
                 EVENTS_TTL_SECONDS,
+                AbortSignal.timeout(10_000),
             );
-            return (parsed.value ?? [])
-                .filter((e): e is RawEvent & { name: string; startsOn: string } =>
-                    Boolean(e.name && e.startsOn),
+            if (!parsed || !Array.isArray(parsed.value))
+                throw new UpstreamError("HornsLink returned no event list; retry the lookup.");
+            return parsed.value
+                .filter(
+                    (e): e is RawEvent & { name: string; startsOn: string } =>
+                        e !== null &&
+                        typeof e.name === "string" &&
+                        typeof e.startsOn === "string" &&
+                        Number.isFinite(Date.parse(e.startsOn)),
                 )
-                .map((e) => ({
-                    name: text(e.name),
-                    startsOn: e.startsOn,
-                    location: e.location ? text(e.location) : null,
-                    rsvpTotal: typeof e.rsvpTotal === "number" ? e.rsvpTotal : 0,
-                }));
+                .map((e) => {
+                    const location = typeof e.location === "string" ? text(e.location) : null;
+                    const building = resolveBuilding(location)?.building;
+                    return {
+                        name: text(e.name),
+                        startsOn: e.startsOn,
+                        endsOn:
+                            typeof e.endsOn === "string" && Number.isFinite(Date.parse(e.endsOn))
+                                ? e.endsOn
+                                : null,
+                        location,
+                        rsvpTotal: typeof e.rsvpTotal === "number" ? e.rsvpTotal : 0,
+                        url: e.id
+                            ? `https://utexas.campuslabs.com/engage/event/${encodeURIComponent(e.id)}`
+                            : null,
+                        buildingCode: building?.code ?? null,
+                        latitude: building?.latitude ?? null,
+                        longitude: building?.longitude ?? null,
+                    };
+                });
         },
     );
+    // A cache hit must not present an event that ended since the cache was populated.
+    return rows
+        .filter((event) => Date.parse(event.endsOn ?? event.startsOn) > Date.parse(nowIso))
+        .sort((a, b) => Date.parse(a.startsOn) - Date.parse(b.startsOn))
+        .slice(0, take);
 }
 
 /** Which query words the rows actually contain. HornsLink ranks on ANY word. */

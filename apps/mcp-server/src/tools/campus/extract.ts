@@ -1,12 +1,17 @@
 // Reads UT's Localist calendar. `source` is on every event so a Longhorn Loop provider can be added
 // alongside later.
 
-import { cached, decode, getText, text } from "../../shared.ts";
-import { metresBetween, resolveBuilding, type Precision } from "./buildings.ts";
+import { cached, decode, getJson, text } from "../../shared.ts";
+import {
+    isNonPhysicalLocation,
+    metresBetween,
+    resolveBuilding,
+    type Precision,
+} from "./buildings.ts";
 import { calendarUrl, eventUrl } from "./urls.ts";
 
 /** Bump on any shape or derived-content change: the CF cache outlives a deploy. */
-const CACHE_VERSION = 2; // 1 stored searchText without the scope break
+const CACHE_VERSION = 3;
 
 /** Windows round up to one of these, so common phrasings share a cache entry. */
 const DAY_BUCKETS = [2, 8, 16, 31, 61];
@@ -201,9 +206,25 @@ function coordinate(value: string | null | undefined, bound: number): number | n
     return Math.abs(n) <= bound ? n : null;
 }
 
-function venueOf(experience: string | null | undefined): VenueType {
+export function inferVenue(location: string | null | undefined, title = ""): VenueType {
+    const where = location?.trim() ?? "";
+    const online =
+        /\b(virtual|online|zoom|webinar|webex|livestream|microsoft teams|google meet)\b/i;
+    if (/\bhybrid\b/i.test(`${title} ${where}`)) return "hybrid";
+    if (online.test(where) || online.test(title)) {
+        return resolveBuilding(where) ? "hybrid" : "virtual";
+    }
+    if (/\bin[- ]person\b/i.test(title)) return "inperson";
+    return where && !isNonPhysicalLocation(where) ? "inperson" : "unknown";
+}
+
+function venueOf(
+    experience: string | null | undefined,
+    location: string | null,
+    title: string,
+): VenueType {
     const value = (experience ?? "").toLowerCase();
-    return value === "virtual" || value === "hybrid" ? value : "inperson";
+    return VENUE_TYPES.find((venue) => venue === value) ?? inferVenue(location, title);
 }
 
 /** `description_text` is plain; `description` is HTML and needs stripping. */
@@ -253,8 +274,10 @@ export function normalizeEvent(raw: RawEvent): CampusEvent[] {
             ? (resolveBuilding(room) ?? resolveBuilding(locationName))
             : null;
 
-    const latitude = feedLat ?? resolved?.building.latitude ?? null;
-    const longitude = feedLng ?? resolved?.building.longitude ?? null;
+    // Never combine one feed axis with one building axis.
+    const hasFeedCoordinates = feedLat !== null && feedLng !== null;
+    const latitude = hasFeedCoordinates ? feedLat : (resolved?.building.latitude ?? null);
+    const longitude = hasFeedCoordinates ? feedLng : (resolved?.building.longitude ?? null);
 
     const filters = event.filters ?? {};
     const plainDescription = fullDescription(event);
@@ -289,7 +312,7 @@ export function normalizeEvent(raw: RawEvent): CampusEvent[] {
                   ? ("building" as const)
                   : null,
         buildingCode: resolved?.building.code ?? null,
-        venue: venueOf(event.experience),
+        venue: venueOf(event.experience, room || locationName, title),
         categories: names(filters["event_types"]),
         audiences: names(filters["event_target_audience"]),
         departments,
@@ -373,7 +396,7 @@ export function buildEvent(opts: {
         longitude: resolved?.building.longitude ?? null,
         coordinateSource: resolved ? "building" : null,
         buildingCode: resolved?.building.code ?? null,
-        venue: opts.venue ?? "inperson",
+        venue: opts.venue ?? inferVenue(room, opts.title),
         categories: [],
         audiences: [],
         departments: [opts.department],
@@ -402,6 +425,13 @@ export interface CalendarResult {
     totalItems: number;
     pagesFetched: number;
     truncated: boolean;
+    failedPages: number[];
+}
+
+export interface SourceCoverage {
+    source: EventSource;
+    status: "complete" | "partial" | "lookup_failed";
+    notes: string[];
 }
 
 /** Cached whole, not per page: a partial set would answer a later call with a prefix. */
@@ -414,57 +444,69 @@ export async function getCalendar(days: number, groupId?: number): Promise<Calen
     // silently get the short answer.
     const bucket = DAY_BUCKETS.find((b) => b >= days) ?? days;
     const key = `calendar:v${CACHE_VERSION}:${bucket}:${groupId ?? "all"}`;
-    return cached(key, TTL_SECONDS, async () => {
-        // Non-optional: `readPage` has proved it is an array, and a `?? []` at every use is where
-        // an empty page would hide.
-        type FetchedPage = { events: RawEvent[]; page?: RawPage["page"] };
-        const readPage = async (page: number): Promise<FetchedPage> => {
-            const body = await getText(calendarUrl({ days: bucket, page, groupId }), TTL_SECONDS);
-            let parsed: RawPage;
-            try {
-                parsed = JSON.parse(body) as RawPage;
-            } catch {
-                throw new Error(
-                    "UT's calendar returned something that is not JSON. It may be down.",
+    return cached(
+        key,
+        TTL_SECONDS,
+        async () => {
+            // Non-optional: `readPage` has proved it is an array, and a `?? []` at every use is where
+            // an empty page would hide.
+            type FetchedPage = { events: RawEvent[]; page?: RawPage["page"] };
+            const readPage = async (page: number): Promise<FetchedPage> => {
+                const parsed = await getJson<RawPage>(
+                    calendarUrl({ days: bucket, page, groupId }),
+                    TTL_SECONDS,
+                    AbortSignal.timeout(10_000),
                 );
-            }
-            if (!parsed || typeof parsed !== "object") {
-                throw new Error("UT's calendar returned an empty response. It may be down.");
-            }
-            // `events: {}` or `[null]` surfaced a raw TypeError as the answer.
-            if (!Array.isArray(parsed.events)) {
-                throw new Error("UT's calendar returned no event list. It may be having trouble.");
-            }
-            return { events: parsed.events, page: parsed.page };
-        };
+                if (!parsed || typeof parsed !== "object") {
+                    throw new Error("UT's calendar returned an empty response. It may be down.");
+                }
+                // `events: {}` or `[null]` surfaced a raw TypeError as the answer.
+                if (!Array.isArray(parsed.events)) {
+                    throw new Error(
+                        "UT's calendar returned no event list. It may be having trouble.",
+                    );
+                }
+                return { events: parsed.events, page: parsed.page };
+            };
 
-        const first = await readPage(1);
-        // Localist's page.total is a count of PAGES, not of events; total_items is the event count.
-        const totalPages = first.page?.total ?? 1;
-        const totalItems = first.page?.total_items ?? 0;
-        const wanted = Math.min(totalPages, MAX_PAGES);
+            const first = await readPage(1);
+            // Localist's page.total is a count of PAGES, not of events; total_items is the event count.
+            const totalPages = first.page?.total ?? 1;
+            const totalItems = first.page?.total_items ?? 0;
+            const wanted = Math.min(totalPages, MAX_PAGES);
 
-        // Page 1 reports the page count, so the rest go out together.
-        const rest =
-            wanted > 1
-                ? await Promise.all(Array.from({ length: wanted - 1 }, (_, i) => readPage(i + 2)))
-                : [];
+            // Page 1 reports the page count, so the rest go out together.
+            const rest =
+                wanted > 1
+                    ? await Promise.allSettled(
+                          Array.from({ length: wanted - 1 }, (_, i) => readPage(i + 2)),
+                      )
+                    : [];
 
-        const events: CampusEvent[] = [];
-        for (const parsed of [first, ...rest]) {
-            for (const raw of parsed.events) {
-                if (raw && typeof raw === "object") events.push(...normalizeEvent(raw));
+            const events: CampusEvent[] = [];
+            const failedPages = rest.flatMap((result, i) =>
+                result.status === "rejected" ? [i + 2] : [],
+            );
+            for (const parsed of [
+                first,
+                ...rest.flatMap((result) => (result.status === "fulfilled" ? [result.value] : [])),
+            ]) {
+                for (const raw of parsed.events) {
+                    if (raw && typeof raw === "object") events.push(...normalizeEvent(raw));
+                }
             }
-        }
 
-        events.sort(byStart);
-        return {
-            events,
-            totalItems,
-            pagesFetched: 1 + rest.length,
-            truncated: totalPages > MAX_PAGES,
-        };
-    });
+            events.sort(byStart);
+            return {
+                events,
+                totalItems,
+                pagesFetched: 1 + rest.length - failedPages.length,
+                truncated: totalPages > MAX_PAGES || failedPages.length > 0,
+                failedPages,
+            };
+        },
+        (result) => (result.failedPages.length ? 30 : TTL_SECONDS),
+    );
 }
 
 export interface EventFilters {

@@ -1,9 +1,10 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import { guard, textWith } from "../../shared.ts";
 
 import {
     ORG_CATEGORIES,
-    allOrgs,
+    directoryOrgs,
     filterOrgs,
     matchCategory,
     orgDetail,
@@ -16,33 +17,12 @@ import {
 } from "./extract.ts";
 import { DIRECTORY_PAGE_SIZE } from "./urls.ts";
 
-const textWith = <T>(body: string, structuredContent: T) => ({
-    content: [{ type: "text" as const, text: body }],
-    structuredContent,
-});
-
-/** Answer with a readable message instead of throwing at the client. */
-const guard =
-    <A>(
-        run: (args: A) => Promise<{ content: { type: "text"; text: string }[]; isError?: boolean }>,
-    ) =>
-    async (args: A) => {
-        try {
-            return await run(args);
-        } catch (error) {
-            return {
-                content: [{ type: "text" as const, text: (error as Error).message }],
-                isError: true,
-            };
-        }
-    };
-
 const DEFAULT_ROWS = 6;
 const MAX_ROWS = 15;
 
-/** A Worker gets 50 subrequests; worst case here is 1 + 15 + 8. */
+/** Cold cached lookups each cost match + fetch + put. Keep below 50, with headroom. */
 const DETAIL_BUDGET = 15;
-const EVENT_BUDGET = 8;
+const EVENT_BUDGET = 7;
 
 /** Rows pulled from a keyword search when nothing else has to be filtered. */
 const SEARCH_OVERFETCH = 50;
@@ -51,9 +31,10 @@ const SEARCH_OVERFETCH = 50;
 const SEARCH_FULL = DIRECTORY_PAGE_SIZE;
 
 const ORG_OUTPUT = z.object({
+    status: z.enum(["available", "partial", "not_found", "needs_input"]),
     matched: z.number(),
     /** What `matched` actually counts, because the three paths differ. */
-    matchedMeaning: z.enum(["exact", "upstream-broad", "before-join-filter"]),
+    matchedMeaning: z.enum(["exact", "upstream-broad", "before-join-filter", "retrieved-subset"]),
     showing: z.number(),
     orgs: z.array(
         z.object({
@@ -67,7 +48,14 @@ const ORG_OUTPUT = z.object({
             instagram: z.string().nullable(),
             linkedin: z.string().nullable(),
             youtube: z.string().nullable(),
-            acceptingJoinRequests: z.boolean(),
+            acceptingJoinRequests: z
+                .boolean()
+                .nullable()
+                .describe(
+                    "HornsLink join-button status only. null means unknown, never closed recruitment.",
+                ),
+            detailStatus: z.enum(["available", "lookup_failed"]),
+            eventsStatus: z.enum(["not_requested", "available", "lookup_failed"]),
             organizationType: z.string().nullable(),
             /** False when this row matched only part of the query. */
             matchesWholeQuery: z.boolean(),
@@ -78,6 +66,11 @@ const ORG_OUTPUT = z.object({
                         startsOn: z.string(),
                         location: z.string().nullable(),
                         rsvpTotal: z.number(),
+                        url: z.string().nullable(),
+                        endsOn: z.string().nullable(),
+                        buildingCode: z.string().nullable(),
+                        latitude: z.number().nullable(),
+                        longitude: z.number().nullable(),
                     }),
                 )
                 .nullable(),
@@ -86,7 +79,13 @@ const ORG_OUTPUT = z.object({
     notes: z.array(z.string()),
 });
 
-type Row = Org & OrgContact & { upcomingEvents: OrgEvent[] | null; matchesWholeQuery: boolean };
+type Row = Org &
+    OrgContact & {
+        upcomingEvents: OrgEvent[] | null;
+        matchesWholeQuery: boolean;
+        detailStatus: "available" | "lookup_failed";
+        eventsStatus: "not_requested" | "available" | "lookup_failed";
+    };
 
 /** Stand-in when an org's detail request fails. */
 const UNKNOWN_CONTACT: OrgContact = {
@@ -95,7 +94,7 @@ const UNKNOWN_CONTACT: OrgContact = {
     instagram: null,
     linkedin: null,
     youtube: null,
-    acceptingJoinRequests: false,
+    acceptingJoinRequests: null,
     organizationType: null,
 };
 
@@ -114,7 +113,9 @@ function describe(row: Row): string {
     ].filter(Boolean);
     lines.push(`  ${links.join(" · ")}`);
 
-    if (!row.acceptingJoinRequests) {
+    if (row.acceptingJoinRequests === null) {
+        lines.push("  Join-request status unavailable; check the HornsLink page.");
+    } else if (!row.acceptingJoinRequests) {
         lines.push("  Not accepting join requests through HornsLink.");
     }
     // "Next:" only on the first, or two events read "Next: ... / Next: ...".
@@ -139,6 +140,7 @@ export function registerOrgTools(server: McpServer) {
         "find_orgs",
         {
             title: "Find UT student organizations",
+            annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
             description:
                 "Search UT's HornsLink directory of 1,200+ registered student organizations. " +
                 "Give a query for what the student is interested in, a category, or both. " +
@@ -206,6 +208,7 @@ export function registerOrgTools(server: McpServer) {
                                 `${ORG_CATEGORIES.join(", ")}.`,
                             {
                                 matched: 0,
+                                status: "needs_input" as const,
                                 matchedMeaning: "exact" as const,
                                 showing: 0,
                                 orgs: [],
@@ -221,11 +224,17 @@ export function registerOrgTools(server: McpServer) {
                 // A query goes upstream, where it is relevance-ranked.
                 let rows: Org[];
                 let matched: number;
+                let truncated = false;
                 // Query-only path: `matched` is HornsLink's any-word total.
                 let matchedIsUpstreamTotal = false;
                 if (query && category) {
                     // Both filters, so the category has to see every ranked row.
                     const search = await searchOrgs(query, SEARCH_FULL);
+                    truncated = search.truncated;
+                    if (search.truncated)
+                        notes.push(
+                            "HornsLink search exceeded the read limit; category matches are incomplete. Narrow the query.",
+                        );
                     rows = filterOrgs(search.rows, { category });
                     matched = rows.length;
                     notes.push(
@@ -239,6 +248,7 @@ export function registerOrgTools(server: McpServer) {
                     }
                 } else if (query) {
                     const search = await searchOrgs(query, SEARCH_OVERFETCH);
+                    truncated = search.truncated;
                     rows = search.rows;
                     // Upstream's own total, not the size of our fetch.
                     matched = search.total;
@@ -249,7 +259,13 @@ export function registerOrgTools(server: McpServer) {
                         );
                     }
                 } else {
-                    const directory = await allOrgs();
+                    const loaded = await directoryOrgs();
+                    const directory = loaded.rows;
+                    truncated = loaded.truncated;
+                    if (loaded.truncated)
+                        notes.push(
+                            "The HornsLink directory exceeded the read limit; counts cover only retrieved organizations. Narrow with a query.",
+                        );
                     rows = filterOrgs(directory, { category });
                     matched = rows.length;
                     if (category) {
@@ -270,9 +286,13 @@ export function registerOrgTools(server: McpServer) {
 
                 if (rows.length === 0) {
                     const tried = [query && `"${query}"`, category].filter(Boolean).join(" in ");
-                    return textWith(`No HornsLink org matched ${tried}.`, {
+                    const message = `No organization in the retrieved HornsLink rows matched ${tried || "this search"}.`;
+                    return textWith([message, ...notes.map((note) => `NOTE: ${note}`)].join("\n"), {
                         matched: 0,
-                        matchedMeaning: "exact" as const,
+                        status: truncated ? ("partial" as const) : ("not_found" as const),
+                        matchedMeaning: truncated
+                            ? ("retrieved-subset" as const)
+                            : ("exact" as const),
                         showing: 0,
                         orgs: [],
                         notes,
@@ -285,7 +305,11 @@ export function registerOrgTools(server: McpServer) {
                 const matchesWholeQuery = (org: Org) => !relevance || whole.has(org.websiteKey);
 
                 // One request per org, so only returnable rows are looked up.
-                const reach = input.acceptingMembers ? DETAIL_BUDGET : limit;
+                const reach = input.acceptingMembers
+                    ? wantEvents
+                        ? EVENT_BUDGET
+                        : DETAIL_BUDGET
+                    : limit;
                 const candidates = rows.slice(0, reach);
                 // allSettled: one org's 404 used to fail the whole answer.
                 const settled = await Promise.allSettled(
@@ -298,6 +322,8 @@ export function registerOrgTools(server: McpServer) {
                         ...org,
                         ...contact,
                         upcomingEvents: null,
+                        detailStatus: result.status === "fulfilled" ? "available" : "lookup_failed",
+                        eventsStatus: "not_requested",
                         matchesWholeQuery: matchesWholeQuery(org),
                     };
                 });
@@ -354,11 +380,20 @@ export function registerOrgTools(server: McpServer) {
                             row.upcomingEvents = await orgEvents(row.id, nowIso, 2).catch(
                                 () => null,
                             );
+                            row.eventsStatus =
+                                row.upcomingEvents === null ? "lookup_failed" : "available";
                         }),
                     );
                     notes.push(
                         "Most HornsLink events are recurring general meetings with no RSVPs; treat an empty list as 'nothing posted', not 'inactive'.",
                     );
+                    const failures = kept.filter(
+                        (row) => row.eventsStatus === "lookup_failed",
+                    ).length;
+                    if (failures)
+                        notes.push(
+                            `${failures} org event lookup(s) failed. Retry; null does not mean no events are posted.`,
+                        );
                 }
 
                 // Counted BEFORE the join filter, which only reaches `reach` rows.
@@ -373,11 +408,22 @@ export function registerOrgTools(server: McpServer) {
                     body + (notes.length ? `\n\n${notes.map((n) => `NOTE: ${n}`).join("\n")}` : ""),
                     {
                         matched,
+                        status:
+                            truncated ||
+                            detailFailures > 0 ||
+                            kept.some((row) => row.eventsStatus === "lookup_failed") ||
+                            (input.acceptingMembers && rows.length > reach)
+                                ? ("partial" as const)
+                                : kept.length
+                                  ? ("available" as const)
+                                  : ("not_found" as const),
                         matchedMeaning: input.acceptingMembers
                             ? ("before-join-filter" as const)
                             : matchedIsUpstreamTotal
                               ? ("upstream-broad" as const)
-                              : ("exact" as const),
+                              : truncated
+                                ? ("retrieved-subset" as const)
+                                : ("exact" as const),
                         showing: kept.length,
                         orgs: kept.map((row) => ({
                             name: row.name,
@@ -391,6 +437,8 @@ export function registerOrgTools(server: McpServer) {
                             linkedin: row.linkedin,
                             youtube: row.youtube,
                             acceptingJoinRequests: row.acceptingJoinRequests,
+                            detailStatus: row.detailStatus,
+                            eventsStatus: row.eventsStatus,
                             organizationType: row.organizationType,
                             matchesWholeQuery: row.matchesWholeQuery,
                             upcomingEvents: row.upcomingEvents,

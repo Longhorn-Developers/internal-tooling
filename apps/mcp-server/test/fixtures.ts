@@ -102,7 +102,10 @@ type ToolResult = {
 };
 
 type Tool = {
-    config: { inputSchema: { parse: (value: unknown) => unknown } };
+    config: {
+        inputSchema: { parse: (value: unknown) => unknown };
+        outputSchema?: { parse: (value: unknown) => unknown };
+    };
     handler: (args: unknown, extra: unknown) => Promise<ToolResult>;
 };
 
@@ -119,7 +122,9 @@ export function toolResultCaller(register: (server: McpServer) => void) {
     return async (name: string, args: Record<string, unknown> = {}): Promise<ToolResult> => {
         const tool = tools.get(name);
         if (!tool) throw new Error(`No such tool: ${name}`);
-        return await tool.handler(tool.config.inputSchema.parse(args), {});
+        const result = await tool.handler(tool.config.inputSchema.parse(args), {});
+        if (!result.isError) tool.config.outputSchema?.parse(result.structuredContent);
+        return result;
     };
 }
 

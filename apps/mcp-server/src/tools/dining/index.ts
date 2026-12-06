@@ -1,5 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import { guard, textWith } from "../../shared";
 
 import {
     AVOID_INGREDIENTS,
@@ -48,28 +49,6 @@ const codes = (list: string[] | undefined, field: string) => {
 };
 
 const text = (body: string) => ({ content: [{ type: "text" as const, text: body }] });
-
-/** Text plus the same answer as data, for clients that would rather not parse prose. */
-const textWith = <T>(body: string, structuredContent: T) => ({
-    content: [{ type: "text" as const, text: body }],
-    structuredContent,
-});
-
-/** Tool handlers answer with a readable message instead of throwing at the client. */
-const guard =
-    <A>(
-        run: (args: A) => Promise<{ content: { type: "text"; text: string }[]; isError?: boolean }>,
-    ) =>
-    async (args: A) => {
-        try {
-            return await run(args);
-        } catch (error) {
-            return {
-                content: [{ type: "text" as const, text: (error as Error).message }],
-                isError: true,
-            };
-        }
-    };
 
 function cap<T>(rows: T[], limit: number, render: (row: T) => string): string {
     const shown = rows.slice(0, limit).map(render).join("\n");

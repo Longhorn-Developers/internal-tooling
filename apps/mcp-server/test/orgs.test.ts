@@ -22,7 +22,7 @@ import { CAMPUS_NOW, stubFetch, toolCaller, toolTextCaller, type FetchLog } from
 
 type OrgsStructured = {
     matched: number;
-    matchedMeaning: "exact" | "upstream-broad" | "before-join-filter";
+    matchedMeaning: "exact" | "upstream-broad" | "before-join-filter" | "retrieved-subset";
     showing: number;
     notes: string[];
     orgs: {
@@ -33,7 +33,7 @@ type OrgsStructured = {
         imageUrl: string | null;
         email: string | null;
         instagram: string | null;
-        acceptingJoinRequests: boolean;
+        acceptingJoinRequests: boolean | null;
         organizationType: string | null;
         matchesWholeQuery: boolean;
         upcomingEvents: { name: string; startsOn: string; rsvpTotal: number }[] | null;
@@ -393,8 +393,8 @@ describe("find_orgs", () => {
             limit: 15,
         });
         expect(result.matched).toBeGreaterThan(8);
-        expect(result.orgs.length).toBe(8);
-        expect(result.notes.join(" ")).toMatch(/Capped at 8 rows/);
+        expect(result.orgs.length).toBe(7);
+        expect(result.notes.join(" ")).toMatch(/Capped at 7 rows/);
     });
 
     it("does not announce a cap when fewer orgs matched than the cap", async () => {
@@ -484,7 +484,7 @@ describe("find_orgs", () => {
         const text = await toolTextCaller(registerOrgTools)("find_orgs", { query: "robotics" });
         // The prose has to say so too: an agent handed an empty array and no sentence tends to
         // invent an explanation for it.
-        expect(text).toMatch(/No HornsLink org matched "robotics"/);
+        expect(text).toMatch(/No organization in the retrieved HornsLink rows matched "robotics"/);
 
         resetCache();
         const result = await toolCaller(registerOrgTools)<OrgsStructured>("find_orgs", {
@@ -624,7 +624,8 @@ describe("loose matches, and saying so", () => {
 
         resetCache();
         const plain = await call<OrgsStructured>("find_orgs", { category: "Educational" });
-        expect(plain.matchedMeaning).toBe("exact");
+        // The captured fixture is an excerpt: 39 rows, with an upstream total of 1,226.
+        expect(plain.matchedMeaning).toBe("retrieved-subset");
     });
 
     it("still answers when one org's detail request fails", async () => {

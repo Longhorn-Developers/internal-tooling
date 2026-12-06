@@ -13,7 +13,21 @@
             "idx": 1,
             "version": "6",
             "when": 1794361552126,
-            "tag": "0001_exec_roles_github_slugs_unique_identities",
+            "tag": "0001_github",
+            "breakpoints": true
+        },
+        {
+            "idx": 2,
+            "version": "6",
+            "when": 1795000000000,
+            "tag": "0002_team_slug",
+            "breakpoints": true
+        },
+        {
+            "idx": 3,
+            "version": "6",
+            "when": 1795126173694,
+            "tag": "0003_technical_vertical",
             "breakpoints": true
         }
     ]

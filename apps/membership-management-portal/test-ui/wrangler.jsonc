@@ -3,7 +3,7 @@
  * calls it through ctx.exports, owns the staging D1 binding, serves /api/sql for local runs, and
  * receives the staging GitHub webhook at /github. Local runs don't use this file; see start.sh.
  *
- * Set in the dashboard (keep_vars preserves them): GITHUB_* vars and secrets (staging org) and
+ * Set in the dashboard (keep_vars preserves them): GITHUB_* and DISCORD_* vars and secrets (staging) and
  * STAGING_DB_TOKEN (secret). The UI itself has no login.
  */
 {

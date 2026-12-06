@@ -1,7 +1,7 @@
 # MMP test UI
 
 A test frontend for the membership portal. Everyone who tests against staging shares one database
-and one GitHub org (`lhd-staging`), so nobody's data drifts from anybody else's.
+and one GitHub org (`lhd-staging`) and Discord server, so nobody's data drifts from anybody else's.
 
 ```text
 local   (pnpm staging)
@@ -25,7 +25,8 @@ confirmation. `failedChanges`, `rejected` and deferred changes are shown separat
 ## Running it locally
 
 1. Download two files from Notion (the link is printed if either is missing):
-   `.dev.vars` in `apps/membership-management-portal` (the staging GitHub App credentials) and
+   `.dev.vars` in `apps/membership-management-portal` (the staging GitHub App credentials and
+   `DISCORD_APP_ID`, `DISCORD_GUILD_ID`, `DISCORD_TOKEN` for the staging bot/server) and
    `test-ui/.dev.vars` (`STAGING_DB_URL` and `STAGING_DB_TOKEN`). They're separate so the shared
    database settings stay out of the portal's generated types.
 2. `pnpm staging`.
@@ -34,7 +35,8 @@ confirmation. `failedChanges`, `rejected` and deferred changes are shown separat
 `wrangler.jsonc` with `--assets` for the UI and both env files passed with `--env-file`. The empty
 `env.staging` there has no D1 binding, so no local database is created, and `--local` means no
 Cloudflare login is needed. It runs your working-tree portal code against the shared staging
-database through the deployed worker's `/api/sql`, and GitHub writes are real (`lhd-staging`).
+database through the deployed worker's `/api/sql`. GitHub (`lhd-staging`) and Discord writes are real;
+use only staging credentials.
 The terminal summary says what is local and what is remote.
 
 Each query is one HTTPS round trip, so big syncs are slower than a real binding.
@@ -54,9 +56,9 @@ The production `membership-worker` has none of this code, so none of it runs the
 
 The deployed worker is `mmp-test-ui-staging` (`test-ui/wrangler.jsonc`). It's the only
 deployed piece: the portal is bundled into it. In the dashboard, set its variables and secrets to
-the **staging** org's values (`GITHUB_*`, `STAGING_DB_TOKEN`) and attach a custom domain. The UI has
+the **staging** values (`GITHUB_*`, `DISCORD_*`, `STAGING_DB_TOKEN`) and attach a custom domain. The UI has
 no login, so anyone with the URL can use it; the only things it can reach are the staging database
-and the `lhd-staging` org. `/api/sql` needs its token and `/github` a valid GitHub signature.
+and the configured GitHub org and Discord server. `/api/sql` needs its token and `/github` a valid GitHub signature.
 Then `pnpm staging:deploy`, and point the staging GitHub webhook at `/github`.
 
 `STAGING_DB_URL` is `https://<that domain>/api/sql`, and `STAGING_DB_TOKEN` is the same secret on both sides.

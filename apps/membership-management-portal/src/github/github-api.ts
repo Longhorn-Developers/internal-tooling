@@ -355,6 +355,8 @@ export class GitHubOrg {
             options.headers['x-github-api-version'] = '2026-03-10'
         })
         client.hook.after('request', (response) => {
+            // GitHub's error bodies aren't typed by Octokit.
+            // oxlint-disable-next-line typescript/no-unsafe-type-assertion
             const data = response.data as { errors?: Array<{ type?: string; message?: string }> }
             this.requestGate.observe(response.status, response.headers, '', data?.errors)
         })

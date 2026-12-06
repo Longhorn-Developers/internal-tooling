@@ -15,8 +15,6 @@ npm run cf-typegen
 
 # Membership Management Portal
 
-Run the offline reconciliation and in-memory SQLite tests with `pnpm test` (Node 24+).
-
 ## Purpose
 
 LHD frequently has new members joining in that need access to software and old members graduating that should be removed from said software. This portal attempts to ease this process of editing permissions for, adding, or removing members of LHD.
@@ -38,7 +36,8 @@ have a `status` (`applicant`, `active`, `inactive`, `alum`; defaults to
 Migration `0003_technical_vertical.sql` converts existing `tech` assignments to `technical`
 and replaces the CHECK constraint without changing memberships or lead flags.
 Coordinate this migration with deployment: RPC callers must send `technical`, not `tech`;
-old workers must not reconcile against the migrated database. Discord role labels stay unchanged.
+old workers must not reconcile against the migrated database. Discord's vertical roles are named
+from these values too (`Technical Leads`, `<Team> | Technical`).
 
 Teams store a unique, non-null `teamSlug`, generated on insertion and independent of
 their display names. GitHub IDs (nullable) and Discord IDs are unique; email uniqueness
@@ -52,16 +51,18 @@ Run these commands from this app's directory to initialize remote D1 using the
 database binding in `wrangler.jsonc`. No `.env` file is needed with Wrangler login:
 
 ```sh
-npm install
-npx wrangler login
-npm run db:migrate
+pnpm install
+pnpm exec wrangler login
+pnpm exec wrangler d1 migrations apply membership-db --remote
 ```
 
 The initial migration creates the tables. Wrangler tracks applied migrations,
 so rerunning is safe.
 
-After changing `src/db/schema.ts`, run `npm run db:generate`, review and commit
-the generated SQL and `drizzle/meta` files, then run `npm run db:migrate`.
+After changing `src/db/schema.ts`, run `pnpm db:generate`, review and commit
+the generated SQL and `drizzle/meta` files, then apply them with the command above. Check that
+generated SQL works on D1, which ignores `PRAGMA foreign_keys=OFF` in migrations (see
+`0002_team_slug.sql`).
 The deployed Worker accesses D1 through `this.env.membership_db`.
 
 ## Database access helpers
@@ -123,7 +124,8 @@ Pass `changes` to `autoFix`, which makes the `fixable` ones; the others need a p
 wrong `github_id`) and come back in `rejected`, never attempted. Errors and blocking preflight
 problems mark a service as failed (`failedServices`); deferred/rejected selections alone do not.
 Only some kinds are `blocking` (below); let the user choose which of the rest
-to pass. A change with no `userId` is for an account that isn't in D1.
+to pass. A change with no `userId` isn't about one D1 user: a shared entity, a setup problem,
+or an account that isn't in D1.
 Unknown kinds and service names are also rejected, not silently discarded or treated as stale.
 Every selected fix is validated up front against fresh D1 and service snapshots before writing.
 Stale or duplicate selections are returned in `failedChanges`, including already-completed removals
@@ -291,35 +293,58 @@ pnpm exec wrangler secret put GITHUB_WEBHOOK_SECRET
 For local testing, put the same values in `.dev.vars` (gitignored) with `GITHUB_ORG=LHD-Staging`
 to override the production org; the key can be quoted across lines or use `\n` escapes.
 
-`GITHUB_ORG`, `GITHUB_EXEC_TEAM` and `GITHUB_LEADS_TEAM` are set in `wrangler.jsonc`.
+`GITHUB_ORG`, `GITHUB_EXEC_TEAM` and `GITHUB_LEADS_TEAM` are vars set in the dashboard
+(`keep_vars` keeps them on deploy), like the Discord ones below.
 
 
 ## Discord
 
-`discord-api.ts` wraps `@discordjs/rest` (rate-limit queues and retries). `discord-roles.ts`
-contains pure role policy; `discord-service.ts` handles preflight, actions, audits and selected fixes.
-Everything is stateless REST: the bot token is sent on each request, so there's no login or session
-to cache. Wrangler vars/secrets: `DISCORD_APP_ID`, `DISCORD_GUILD_ID`, `DISCORD_TOKEN`.
+`discord-api.ts` wraps `@discordjs/rest` (rate-limit queues and retries), `discord-roles.ts` is pure
+role policy, and `discord-service.ts` is the `DiscordService`. Requests are stateless REST, so
+there's no session to cache. Wrangler vars/secrets: `DISCORD_APP_ID`, `DISCORD_GUILD_ID`, `DISCORD_TOKEN`.
 
-- `users.discord_id` is the user's Discord **username**. Members are found with Search Guild Members
-  (an exact username match; no privileged intent needed), so a wrong or changed username shows up as
-  `user_not_in_guild`. Changes about thread membership use Discord user ids as their `target`.
-- Roles are found by name (`Members`, `Leads`, `Technical Leads`, `<Team>`, `<Team> Technical`, exec
-  roles, ...). Exec roles come from `users.exec_role`.
-- Each team has a channel named by its `team_slug` (at most 100 characters) in the **Project Channels**
-  category. It's created with no overwrites, so it uses the category's permissions, plus a private
-  `leads` thread with invitations disabled. Its explicit members are the team's leads and the bot;
-  Discord administrators and users with Manage Threads can also view private threads.
-  A new team member gets a best-effort welcome embed.
-- The onboarding question "What projects do you want to follow?" gets one option per team, pointing at
-  its channel. Other onboarding prompts are never touched.
-- The bot must be installed with `DISCORD_PERMISSIONS_REQUIRED` (`discord-api.ts`) and its role must
-  sit above every role it manages. Every action checks this first and changes nothing if it fails; the
-  `missing_permissions`/`role_above_bot`/`bot_not_in_guild` changes are manual and their reason
-  includes the install link.
-- Enable **Server Members Intent** in the Developer Portal for thread-member enumeration (separate
-  from OAuth permissions), and Community for project onboarding. Preflight also checks channel
-  overwrites, name ambiguities, and provisioning limits.
-- Channels are never deleted for you: `deleteTeam` and `syncService` report `delete_channel` changes
-  whose reason says they're optional, and they happen only if you pass them to `autoFix`.
-  Their targets are channel IDs, not names; approval is rejected if a channel now belongs to a team.
+Every operation plans against one snapshot of D1 and the server (reads only), then:
+
+- **syncs** report the plan and change nothing;
+- **actions** apply their part of the plan only if nothing blocks it. Granting actions stop for any
+  blocking change; revoking actions (`removeUserFromTeam`, `deactivateUser`, `removeExec`,
+  `deleteTeam`) never wait for something to be created and only stop for setup problems;
+- **`autoFix`** applies selections a fresh sync still reports, after rejecting stale or duplicate
+  ones and blocking on a setup problem touching the selection, a Discord limit, or a prerequisite
+  the selection leaves out. Creations come first, so one pass fixes everything a sync reported.
+
+Only bot-wide problems (access, permissions, the Server Members Intent) block everything. The rest
+(ambiguous names, a channel's overwrites, onboarding) block only operations that touch that role,
+channel or the onboarding question. All onboarding changes are applied in one write.
+
+A write failing partway can't be rolled back; sync again to see what's left.
+
+- `users.discord_id` is the Discord **username**, matched exactly against the member list (listed
+  once per RPC; needs the Server Members Intent). A wrong or changed username shows up as
+  `user_not_in_guild`. Leads-thread changes target Discord user ids.
+- Roles are found by name (`Members`, `Leads`, `Technical Leads`, `<Team>`, `<Team> | Technical`,
+  exec roles, ...). Exec roles come from `users.exec_role`; directors also get their vertical's
+  Leads roles. Moving between exec roles is planned from D1, so the old role's access is dropped.
+- Each team has a channel named by its `team_slug` in **Project Channels** with the category's
+  permissions (`sync_channel` moves it there or resets drifted overwrites), and a private `Leads`
+  thread with invitations disabled whose members are exactly the team's leads and the bot. Team
+  membership actions also remove anyone else from it. (Admins and anyone with
+  Manage Threads can also see private threads.) A new team member gets a best-effort welcome embed,
+  sent only by the action that first gives them the team role.
+- `deleteTeam` empties the leads thread, deletes the team's roles, drops its onboarding option and
+  recomputes former members' shared ranks (`Leads`, `<Vertical> Fellows`, ...).
+- The onboarding question "Which projects do you want to follow?" offers one option per team,
+  pointing only at its channel. Other questions are never touched.
+- `bot_setup` and `setup_conflict` changes need a person; their reasons say what to fix and include
+  the install link where relevant. They cover: the bot missing from the server, missing permissions
+  (`DISCORD_PERMISSIONS_REQUIRED`, server-wide or through channel overwrites), roles at or above the
+  bot's, the Server Members Intent (Developer Portal), Community (for onboarding), ambiguous names,
+  and Discord's limits.
+- Channels are never deleted for you: `deleteTeam` and `syncService` report optional `delete_channel`
+  changes (targeting channel ids), applied only if you pass them to `autoFix` and onboarding no
+  longer uses the channel. `syncService` also reports optional `delete_role` for `<Team> | <Vertical>`
+  roles (and their `<Team>` role) that match no team. `createTeam` never adopts a same-named channel
+  from outside the category.
+
+`syncService` also reports `remove_orphan_leads_member` for leftover leads-thread members;
+its target is `<thread id>/<Discord user id>` so cleanups in different orphan channels remain distinct.

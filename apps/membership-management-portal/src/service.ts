@@ -1,10 +1,8 @@
-import type { Vertical } from './db/schema'
+import type { ExecRole, Vertical } from './db/schema'
 import { MembershipDatabase, Team, User } from './db/access'
 import Env = Cloudflare.Env
 
-export { execRoles } from './db/schema'
-export type { ExecRole } from './db/schema'
-import type { ExecRole } from './db/schema'
+export type { ExecRole }
 
 /**
  * Something a service reports: an entity an action needs that doesn't exist, a setup problem,
@@ -89,12 +87,7 @@ export abstract class Service {
 
     abstract removeUserFromTeam(user: User, team: Team): Promise<ServiceResult>
 
-    abstract onboardUser(
-        name: string,
-        email: string,
-        github: string | undefined,
-        discord: string,
-    ): Promise<ServiceResult>
+    abstract onboardUser(user: User): Promise<ServiceResult>
 
     abstract deactivateUser(user: User): Promise<ServiceResult>
 

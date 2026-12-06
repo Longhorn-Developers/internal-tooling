@@ -262,7 +262,7 @@ export class MembershipDatabase {
     }
 
     // returns the old team
-    async deleteTeam(teamId: string): Promise<Team> {
+    async deleteTeam(teamId: string): Promise<Team | undefined> {
         const [, team] = await this.db.batch([
             this.db.delete(teamUsers).where(eq(teamUsers.teamId, teamId)),
             this.db.delete(teams).where(eq(teams.id, teamId)).returning(),

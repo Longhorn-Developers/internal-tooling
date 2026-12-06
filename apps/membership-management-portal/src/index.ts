@@ -38,7 +38,7 @@ export default { fetch: handleGitHubWebhook } satisfies ExportedHandler<Env>
 
 // The Worker: other Workers call these methods through the MembershipService RPC binding.
 // Each action updates D1 and then runs on every service; every RPC returns the changes the
-// services need and the names of those that didn't complete (see RpcResult).
+// services need and the names of those that didn't complete (see RPCResult).
 // GitHub App credentials are secrets (see README); GITHUB_ORG/GITHUB_EXEC_TEAM/GITHUB_LEADS_TEAM
 // are wrangler vars.
 export class MembershipService extends WorkerEntrypoint {
@@ -87,17 +87,7 @@ export class MembershipService extends WorkerEntrypoint {
             status: 'active',
         })
 
-        const result = await this.run((s) =>
-            s.onboardUser(user.name, user.email, user.githubId ?? undefined, user.discordId),
-        )
-
-        return {
-            userId: user.id,
-            ...result,
-            ...(result.changes
-                ? { changes: result.changes.map((change) => ({ ...change, userId: user.id })) }
-                : {}),
-        }
+        return { userId: user.id, ...(await this.run((s) => s.onboardUser(user))) }
     }
 
     /** Changes a user's details; a changed GitHub account moves their access in the services. */

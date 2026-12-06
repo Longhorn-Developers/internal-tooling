@@ -5,7 +5,7 @@
 # Cloudflare login is needed.
 #
 # Two env files, both downloaded from Notion:
-#   .dev.vars          staging GitHub App credentials (also what cf-typegen reads)
+#   .dev.vars          staging GitHub App and Discord bot credentials (also what cf-typegen reads)
 #   test-ui/.dev.vars  STAGING_DB_URL and STAGING_DB_TOKEN (kept out of the portal's generated types)
 set -euo pipefail
 
@@ -31,7 +31,7 @@ cat <<'EOF'
 STAGING test UI
   local:  the test UI and all membership portal code, called through ctx.exports (real RPC)
   remote: the shared staging database (through the deployed test UI's /api/sql) and the
-          lhd-staging GitHub org; everyone testing uses the same data
+          lhd-staging GitHub org and staging Discord server; all service writes are real
   The GitHub webhook is not local: it runs on the deployed staging worker.
 
 EOF

@@ -8,6 +8,7 @@ import {
 } from 'discord-api-types/v10'
 import type {
     APIApplication,
+    APIChannel,
     APIGuild,
     APIGuildChannel,
     APIGuildMember,
@@ -17,6 +18,7 @@ import type {
     APIThreadChannel,
     APIThreadList,
     APIThreadMember,
+    RESTPatchAPIChannelJSONBody,
     RESTPostAPIGuildChannelJSONBody,
     RESTPostAPIChannelMessageJSONBody,
     RESTGetAPIChannelThreadsArchivedPrivateResult,
@@ -43,23 +45,29 @@ export const DISCORD_PERMISSIONS_REQUIRED =
     PermissionFlagsBits.SendMessagesInThreads | // add members to a thread
     PermissionFlagsBits.EmbedLinks // welcome embeds
 
-export const installUrl = (env: Pick<Env, 'DISCORD_APP_ID'>) =>
-    `https://discord.com/oauth2/authorize?client_id=${env.DISCORD_APP_ID}` +
+export const installUrl = (appId: string) =>
+    `https://discord.com/oauth2/authorize?client_id=${appId}` +
     `&permissions=${DISCORD_PERMISSIONS_REQUIRED}&integration_type=0&scope=bot`
 
-/** Names of the permissions in `mask`, for error messages. */
-export const permissionNames = (mask: bigint) =>
-    Object.entries(PermissionFlagsBits)
-        .filter(([, bit]) => (mask & bit) !== 0n)
-        .map(([name]) => name)
+/** Names of the permissions in `mask`, for error messages (one per bit; some bits have aliases). */
+export const permissionNames = (mask: bigint) => [
+    ...new Map(
+        Object.entries(PermissionFlagsBits)
+            .filter(([, bit]) => (mask & bit) !== 0n)
+            .map(([name, bit]) => [bit, name]),
+    ).values(),
+]
 
-export type Channel = APIGuildChannel
-export type Thread = APIThreadChannel
-export type Role = APIRole
 export type Member = APIGuildMember & { user: NonNullable<APIGuildMember['user']> }
 
 const isCode = (e: unknown, code: RESTJSONErrorCodes) =>
     e instanceof ServiceError && e.code === `DISCORD_${code}`
+
+const methods = { GET: 'get', POST: 'post', PUT: 'put', PATCH: 'patch', DELETE: 'delete' } as const
+const isThread = (channel: APIChannel): channel is APIThreadChannel =>
+    channel.type === ChannelType.PrivateThread ||
+    channel.type === ChannelType.PublicThread ||
+    channel.type === ChannelType.AnnouncementThread
 
 /**
  * Typed wrapper over `@discordjs/rest`: one method per thing the service needs, nothing about teams
@@ -94,7 +102,11 @@ export class DiscordApi {
     private async request<T = void>(
         method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
         route: `/${string}`,
-        { body, reason, query }: { body?: unknown; reason?: string; query?: Record<string, string> } = {},
+        {
+            body,
+            reason,
+            query,
+        }: { body?: unknown; reason?: string; query?: Record<string, string> } = {},
     ): Promise<T> {
         // Repeated 401s count against the IP's invalid-request limit, so stop after the first
         if (this.tokenRejected) {
@@ -106,14 +118,13 @@ export class DiscordApi {
             )
         }
         try {
-            const result = await this.rest[method.toLowerCase() as Lowercase<typeof method>](
-                route,
-                {
-                    body,
-                    reason,
-                    query: query ? new URLSearchParams(query) : undefined,
-                },
-            )
+            const result = await this.rest[methods[method]](route, {
+                body,
+                reason,
+                query: query ? new URLSearchParams(query) : undefined,
+            })
+            // Endpoint wrappers declare Discord's response type; REST returns unknown.
+            // oxlint-disable-next-line typescript/no-unsafe-type-assertion
             return result as T
         } catch (e) {
             if (e instanceof DiscordAPIError) {
@@ -155,27 +166,28 @@ export class DiscordApi {
 
     // ---------- Members ----------
 
-    /**
-     * The member with this Discord username, or null if there isn't one in the server. Search matches
-     * username or nickname prefixes, so this picks the exact username out of the results. It
-     * doesn't need the privileged Server Members intent.
-     */
-    async findMember(username: string): Promise<Member | null> {
-        const wanted = username.trim().toLowerCase()
-        if (!wanted) return null
-
-        const search = (limit: number) =>
-            this.request<APIGuildMember[]>('GET', Routes.guildMembersSearch(this.guildId), {
-                query: { query: wanted, limit: String(limit) },
-            })
-        const exact = (members: APIGuildMember[]) =>
-            members.find(
-                (m): m is Member => !m.user?.bot && m.user?.username.toLowerCase() === wanted,
-            ) ?? null
-
-        const page = await search(100)
-        // A full page means more members share the prefix, so the exact one could be past it
-        return exact(page) ?? (page.length === 100 ? exact(await search(1000)) : null)
+    /** Every human member of the server. Needs the privileged Server Members intent. */
+    async members(): Promise<Member[]> {
+        const all: Member[] = []
+        let after = '0'
+        for (;;) {
+            const page = await this.request<APIGuildMember[]>(
+                'GET',
+                Routes.guildMembers(this.guildId),
+                { query: { limit: '1000', after } },
+            )
+            all.push(...page.filter((m): m is Member => !!m.user && !m.user.bot))
+            const last = page.at(-1)?.user?.id
+            if (page.length < 1000) return all
+            if (!last || last === after)
+                throw new ServiceError(
+                    SERVICE,
+                    'INCOMPLETE_MEMBERS',
+                    true,
+                    'Guild-member pagination stalled',
+                )
+            after = last
+        }
     }
 
     /** A member by user id, or null if they aren't in the server. */
@@ -216,7 +228,7 @@ export class DiscordApi {
         return this.request('GET', Routes.guild(this.guildId))
     }
 
-    createRole(name: string, reason?: string): Promise<Role> {
+    createRole(name: string, reason?: string): Promise<APIRole> {
         return this.request('POST', Routes.guildRoles(this.guildId), {
             body: { name, permissions: '0', mentionable: false },
             reason,
@@ -231,21 +243,20 @@ export class DiscordApi {
 
     // ---------- Channels ----------
 
-    channels(): Promise<Channel[]> {
+    channels(): Promise<APIGuildChannel[]> {
         return this.request('GET', Routes.guildChannels(this.guildId))
     }
 
-    createChannel(body: RESTPostAPIGuildChannelJSONBody, reason?: string): Promise<Channel> {
-        // a guild channel, since that's what POST /guilds/{id}/channels makes
-        return this.request<Channel>('POST', Routes.guildChannels(this.guildId), { body, reason })
+    createChannel(
+        body: RESTPostAPIGuildChannelJSONBody,
+        reason?: string,
+    ): Promise<APIGuildChannel> {
+        return this.request('POST', Routes.guildChannels(this.guildId), { body, reason })
     }
 
-    /** Moves a channel into a category and syncs its permissions with it. */
-    moveChannel(channelId: string, parentId: string, reason?: string) {
-        return this.request('PATCH', Routes.guildChannels(this.guildId), {
-            body: [{ id: channelId, parent_id: parentId, lock_permissions: true }],
-            reason,
-        })
+    /** Edits a channel or thread (category, permission overwrites, archived, invitable, ...). */
+    editChannel(channelId: string, body: RESTPatchAPIChannelJSONBody, reason?: string) {
+        return this.request('PATCH', Routes.channel(channelId), { body, reason })
     }
 
     deleteChannel(channelId: string, reason?: string) {
@@ -261,17 +272,17 @@ export class DiscordApi {
     // ---------- Threads ----------
 
     /** Every active thread in the server, public and private. */
-    async activeThreads(): Promise<Thread[]> {
+    async activeThreads(): Promise<APIThreadChannel[]> {
         const { threads } = await this.request<APIThreadList>(
             'GET',
             Routes.guildActiveThreads(this.guildId),
         )
-        return threads as Thread[]
+        return threads.filter(isThread)
     }
 
     /** All archived private threads, including older pages. */
-    async archivedPrivateThreads(channelId: string): Promise<Thread[]> {
-        const all: Thread[] = []
+    async archivedPrivateThreads(channelId: string): Promise<APIThreadChannel[]> {
+        const all: APIThreadChannel[] = []
         let before: string | undefined
         for (;;) {
             const page = await this.request<RESTGetAPIChannelThreadsArchivedPrivateResult>(
@@ -281,10 +292,10 @@ export class DiscordApi {
                     query: { limit: '100', ...(before && { before }) },
                 },
             )
-            all.push(...(page.threads as Thread[]))
+            const threads = page.threads.filter(isThread)
+            all.push(...threads)
             if (!page.has_more) return all
-            const cursor = (page.threads.at(-1) as Thread | undefined)?.thread_metadata
-                ?.archive_timestamp
+            const cursor = threads.at(-1)?.thread_metadata?.archive_timestamp
             if (!cursor || cursor === before)
                 throw new ServiceError(
                     SERVICE,
@@ -297,7 +308,11 @@ export class DiscordApi {
     }
 
     /** Creates a private thread only moderators can add people to. */
-    createPrivateThread(channelId: string, name: string, reason?: string): Promise<Thread> {
+    createPrivateThread(
+        channelId: string,
+        name: string,
+        reason?: string,
+    ): Promise<APIThreadChannel> {
         return this.request('POST', Routes.threads(channelId), {
             body: {
                 name,
@@ -306,20 +321,6 @@ export class DiscordApi {
                 auto_archive_duration: ThreadAutoArchiveDuration.OneWeek,
             },
             reason,
-        })
-    }
-
-    unarchiveThread(threadId: string, reason?: string) {
-        return this.request('PATCH', Routes.channel(threadId), {
-            body: { archived: false },
-            reason,
-        })
-    }
-
-    secureThread(threadId: string) {
-        return this.request('PATCH', Routes.channel(threadId), {
-            body: { invitable: false },
-            reason: 'Only moderators may invite leads',
         })
     }
 
@@ -377,7 +378,7 @@ export class DiscordApi {
         return this.request('GET', Routes.guildOnboarding(this.guildId))
     }
 
-    /** Replaces the whole prompt list; send back every prompt you want to keep. */
+    /** Replaces the prompt list (send back every prompt to keep), and any other field sent. */
     putOnboarding(body: RESTPutAPIGuildOnboardingJSONBody, reason?: string) {
         return this.request<APIGuildOnboarding>('PUT', Routes.guildOnboarding(this.guildId), {
             body,

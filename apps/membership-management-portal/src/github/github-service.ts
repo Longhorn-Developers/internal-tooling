@@ -118,14 +118,14 @@ export class GitHubService extends Service {
         return this.done([])
     }
 
-    async onboardUser(
-        _name: string,
-        _email: string,
-        github: string | undefined,
-        _discord: string,
-    ): Promise<ServiceResult> {
+    async onboardUser(user: User): Promise<ServiceResult> {
+        const github = user.githubId
         if (!github || (await this.gh.exists(github))) return this.done([])
-        return this.blocked([this.change('github_user_not_found', github, this.notFound(github))])!
+        return this.blocked([
+            this.change('github_user_not_found', github, this.notFound(github), {
+                userId: user.id,
+            }),
+        ])!
     }
 
     async deactivateUser(user: User): Promise<ServiceResult> {

@@ -1,19 +1,23 @@
-import { ApplicationFlags, ChannelType, PermissionFlagsBits } from 'discord-api-types/v10'
+import {
+    ApplicationFlags,
+    ChannelType,
+    GuildFeature,
+    GuildOnboardingPromptType,
+    OverwriteType,
+    PermissionFlagsBits,
+} from 'discord-api-types/v10'
 import type {
+    APIGuildChannel,
     APIGuildOnboarding,
-    APIGuildOnboardingPrompt,
+    APIOverwrite,
+    APIRole,
+    APIThreadChannel,
     RESTAPIGuildOnboardingPrompt,
 } from 'discord-api-types/v10'
-import type { MembershipState, Team, TeamUser, User } from '../db/access'
+import type { MembershipState, Team, User } from '../db/access'
 import type { Vertical } from '../db/schema'
-import { Service, ServiceError, execRoles } from '../service'
-import type {
-    ExecRole,
-    FailedChange,
-    FixServiceResult,
-    NeededChange,
-    ServiceResult,
-} from '../service'
+import { Service, ServiceError } from '../service'
+import type { FailedChange, FixServiceResult, NeededChange, ServiceResult } from '../service'
 import {
     DISCORD_PERMISSIONS_REQUIRED,
     DiscordApi,
@@ -21,1820 +25,1288 @@ import {
     installUrl,
     permissionNames,
 } from './discord-api'
-import type { Channel, Role, Thread } from './discord-api'
+import type { Member } from './discord-api'
 import {
     MEMBER_ROLE,
-    LEAD_ROLE,
-    EXEC_BOARD_ROLE,
-    norm,
-    verticalLabel,
-    execLeadVertical,
-    roleNames,
-    teamRoleNames,
-    rankRoleNames,
-    managedNames,
-    hasEnded,
-    isLeadOf,
-    wantedNames,
-    withAssignment,
-    groupRows,
     execWanted,
-    execKeep,
-    teamScopeWanted,
     fullWanted,
+    isLead,
+    norm,
+    rankWanted,
+    sharedRoleNames,
+    teamOfRole,
+    teamRoleNames,
+    teamWanted,
+    verticalLabel,
 } from './discord-roles'
 import type { Wanted } from './discord-roles'
 
-// ============================================================
-// Naming
-// Roles are found by name (case-insensitive) so D1 doesn't have to store role ids. A team's
-// channel is named by its team slug. Change these to change the server's conventions.
-// ============================================================
+const CATEGORY = 'Project Channels' // every team channel lives here
+const LEADS_THREAD = 'Leads' // private thread in each team channel, for the team's leads only
+const PROMPT = 'Which projects do you want to follow?' // the onboarding question this service owns
 
-const CATEGORY_NAME = 'Project Channels' // every team channel lives here
-const LEADS_THREAD = 'Leads' // private thread in each team channel, only for the team's leads
-const ONBOARDING_PROMPT = 'Which projects do you want to follow?' // the onboarding question this service manages
+/** Which actions apply a kind: grants, revocations, or entity creation. */
+type Applier = 'members' | 'removals' | 'entities'
+type KindInfo = { blocking?: true; manual?: true; by?: Applier[]; needs?: string[] }
 
-const WELCOME_COLOR = 0xbf5700 // burnt orange
-
-// ============================================================
-// Changes. `manual` ones need a person; `blocking` ones are entities an action can't run without.
-// ============================================================
-
+/**
+ * Every change this service reports, in the order they're applied: entities before what needs them,
+ * grants before revocations, deletions last. `manual` ones need a person. `blocking` ones stop an
+ * action that would need them, before it changes anything. `by` says which actions apply the kind
+ * (the rest only report it), and `needs` what has to exist first, which autoFix checks.
+ */
 const kinds = {
-    // the bot or its setup
-    missing_permissions: { blocking: true, manual: true },
-    bot_not_in_guild: { blocking: true, manual: true },
-    role_above_bot: { blocking: true, manual: true },
-    onboarding_unavailable: { blocking: true, manual: true },
+    bot_setup: { blocking: true, manual: true },
     setup_conflict: { blocking: true, manual: true },
-    members_intent_required: { blocking: true, manual: true },
-    // a user's account
     user_not_in_guild: { blocking: true, manual: true },
-    user_missing_discord_id: { blocking: true, manual: true },
-    // entities
-    create_role: { blocking: true },
-    create_category: { blocking: true },
-    create_team_channel: { blocking: true },
-    create_leads_thread: { blocking: true },
-    secure_leads_thread: { blocking: true },
-    move_channel: {},
-    set_onboarding_option: {},
-    remove_onboarding_option: {},
-    delete_channel: {}, // never done unless a person passes it to autoFix
-    // memberships
-    add_role: {},
-    remove_role: {},
-    add_leads_member: {},
-    remove_leads_member: {},
-} satisfies Record<string, { blocking?: true; manual?: true }>
+    create_role: { blocking: true, by: ['entities'] },
+    create_category: { blocking: true, by: ['entities'] },
+    create_channel: { blocking: true, by: ['entities'], needs: ['create_category'] },
+    sync_channel: { needs: ['create_category'] },
+    create_leads_thread: { blocking: true, by: ['entities'], needs: ['create_channel'] },
+    secure_leads_thread: { blocking: true, by: ['entities'], needs: ['create_channel'] },
+    add_role: { by: ['members'], needs: ['create_role'] },
+    add_leads_member: {
+        by: ['members'],
+        needs: ['create_channel', 'create_leads_thread', 'secure_leads_thread'],
+    },
+    remove_role: { by: ['members', 'removals'] },
+    remove_leads_member: { by: ['members', 'removals'] },
+    remove_orphan_leads_member: {},
+    delete_role: { by: ['removals'] },
+    // Applied together, in one onboarding write.
+    set_onboarding_option: { by: ['entities'], needs: ['create_channel'] },
+    remove_onboarding_option: { by: ['removals'] },
+    delete_channel: {}, // optional: only when a person passes it to autoFix
+} satisfies Record<string, KindInfo>
 type Kind = keyof typeof kinds
 
-// Order autoFix makes changes in: things before what depends on them, deletions last.
-const fixOrder: Kind[] = [
-    'create_role',
-    'create_category',
-    'create_team_channel',
-    'create_leads_thread',
-    'secure_leads_thread',
-    'move_channel',
-    'add_role',
-    'remove_role',
-    'add_leads_member',
-    'remove_leads_member',
-    'set_onboarding_option',
-    'remove_onboarding_option',
-    'delete_channel',
-]
+const ORDER = Object.keys(kinds)
+const infoOf = (kind: string): KindInfo | undefined =>
+    Object.hasOwn(kinds, kind) ? (kinds as Record<string, KindInfo>)[kind] : undefined
+const isOnboarding = (c: NeededChange) => c.kind.endsWith('_onboarding_option')
 
-const infoOf = (kind: string): { blocking?: true; manual?: true } | undefined =>
-    Object.hasOwn(kinds, kind) ? (kinds as Record<string, {}>)[kind] : undefined
+const optionTitle = (team: Team) => team.name.slice(0, 50) // Discord's option title limit
 
-type Ids = { teamId?: string; userId?: string }
+/** Overwrites in a comparable form; a channel synced with its category has the same ones. */
+const overwrites = (channel: APIGuildChannel) =>
+    JSON.stringify(
+        (channel.permission_overwrites ?? [])
+            .map(({ id, type, allow, deny }) => ({ id, type, allow, deny }))
+            .sort((a, b) => a.id.localeCompare(b.id)),
+    )
 
-function change(kind: Kind, target: string, reason: string, ids: Ids = {}): NeededChange {
-    const info: { blocking?: true; manual?: true } = kinds[kind]
-    return {
-        service: SERVICE,
-        kind,
-        target,
-        reason,
-        ...ids,
-        fixable: !info.manual,
-        blocking: !!info.blocking,
-    }
+const need = <T>(value: T | undefined, what: string): T => {
+    if (value === undefined)
+        throw new ServiceError(SERVICE, 'MISSING_ENTITY', false, `${what} doesn't exist`)
+    return value
 }
 
-function dedupe(changes: NeededChange[]): NeededChange[] {
-    const seen = new Set<string>()
-    return changes.filter((c) => {
-        const key = [c.kind, norm(c.target), c.userId ?? '', c.teamId ?? ''].join('|')
-        if (seen.has(key)) return false
-        seen.add(key)
-        return true
-    })
+const memo = <K, V>(cache: Map<K, Promise<V>>, key: K, load: () => Promise<V>) => {
+    const hit = cache.get(key)
+    if (hit) return hit
+    const value = load()
+    cache.set(key, value)
+    return value
 }
 
-/** The action ran (or had nothing to do). Non-blocking changes are things it noticed. */
-const ok = (changes: NeededChange[] = []): ServiceResult => ({
-    changes: dedupe(changes),
-    failed: false,
-})
-/** The action did not run: something it needs is missing, and nothing was changed. */
-const blocked = (changes: NeededChange[]): ServiceResult => ({
-    changes: dedupe(changes),
-    failed: true,
-})
-const isBlocked = (changes: NeededChange[]) => changes.some((c) => c.blocking)
+/** Someone who hasn't joined yet doesn't block a sync or a revocation. */
+const joinLater = (c: NeededChange) =>
+    c.kind === 'user_not_in_guild' ? { ...c, blocking: false } : c
 
-const roleMissing = (name: string) =>
-    new ServiceError(SERVICE, 'ROLE_MISSING', false, `Role "${name}" does not exist`)
-const notInGuildError = (discordId: string) =>
-    new ServiceError(SERVICE, 'USER_NOT_IN_GUILD', false, `${discordId} hasn't joined the server`)
-
-// ============================================================
-// A snapshot of the server, loaded fresh at the start of every operation so something someone
-// just created by hand is seen immediately.
-// ============================================================
-
-class RoleBook {
-    private roles = new Map<string, Role>()
-    add(role: Role) {
-        this.roles.set(role.id, role)
-    }
-    remove(role: Role) {
-        this.roles.delete(role.id)
-    }
-    get(id: string) {
-        return this.roles.get(id)
-    }
-    nameOf(id: string) {
-        return this.get(id)?.name
-    }
-    get size() {
-        return this.roles.size
-    }
-    private named(name: string) {
-        return [...this.roles.values()].filter((r) => !r.managed && norm(r.name) === norm(name))
-    }
-    find(name: string) {
-        return this.named(name)[0]
-    }
-    ambiguous(name: string) {
-        return this.named(name).length > 1
-    }
-}
-
-type LeadsThread = { thread: Thread; archived: boolean }
-
-class Guild {
-    private activeThreads?: Thread[]
-    private archivedThreads = new Map<string, Thread[]>()
-    private members = new Map<string, Promise<Set<string>>>()
+/** One RPC's view of the server. Reads are cached; writes update it so later steps see them. */
+class Server {
+    /** Setup problems that only block what touches their target (a role or channel name, or the prompt). */
+    readonly scoped: NeededChange[] = []
+    private active?: Promise<APIThreadChannel[]>
+    private onboardingState?: Promise<APIGuildOnboarding>
+    private byUsername?: Promise<Map<string, Member>>
+    private readonly archived = new Map<string, Promise<APIThreadChannel[]>>()
+    private readonly threadMembers = new Map<string, Promise<Set<string>>>()
 
     constructor(
         readonly api: DiscordApi,
-        readonly book: RoleBook,
-        readonly channels: Channel[],
-        readonly problems: NeededChange[] = [],
-        readonly features: string[] = [],
+        readonly roles: APIRole[],
+        readonly channels: APIGuildChannel[],
+        readonly community: boolean,
+        readonly top: number, // position of the bot's highest role; it can only manage roles below
     ) {}
 
-    static async load(api: DiscordApi): Promise<Guild> {
-        const book = new RoleBook()
-        try {
-            const [guild, channels] = await Promise.all([api.guild(), api.channels()])
-            for (const role of guild.roles) book.add(role)
-            return new Guild(api, book, channels, [], guild.features)
-        } catch (e) {
-            if (
-                !(e instanceof ServiceError) ||
-                ![
-                    'DISCORD_10004',
-                    'DISCORD_50001',
-                    'DISCORD_50013',
-                    'DISCORD_50014',
-                    'DISCORD_HTTP_401',
-                    'DISCORD_HTTP_403',
-                ].includes(e.code)
-            )
-                throw e
-            return new Guild(
-                api,
-                book,
-                [],
-                [
-                    change(
-                        'missing_permissions',
-                        api.guildId,
-                        `The bot cannot read the server setup (${e.message}). Verify DISCORD_TOKEN, DISCORD_APP_ID and DISCORD_GUILD_ID, then install/re-authorize it: ${installUrl({ DISCORD_APP_ID: api.botId })}`,
-                    ),
-                ],
-            )
-        }
+    problems(...names: string[]) {
+        const keys = new Set(names.map(norm))
+        return this.scoped.filter((c) => keys.has(norm(c.target)))
     }
 
-    category(): Channel | undefined {
+    role(name: string) {
+        return this.roles.find((r) => !r.managed && norm(r.name) === norm(name))
+    }
+
+    get category() {
         return this.channels.find(
-            (c) => c.type === ChannelType.GuildCategory && norm(c.name) === norm(CATEGORY_NAME),
+            (c) => c.type === ChannelType.GuildCategory && norm(c.name) === norm(CATEGORY),
         )
     }
 
-    channelOf(slug: string): Channel | undefined {
+    channel(slug: string) {
         return this.channels.find((c) => c.type === ChannelType.GuildText && c.name === slug)
     }
 
-    /** The team channels this service owns: text channels in the category. */
-    categoryChannels(): Channel[] {
-        const category = this.category()
-        return category
-            ? this.channels.filter(
-                  (c) => c.type === ChannelType.GuildText && c.parent_id === category.id,
-              )
-            : []
+    /** The member with this username; every member is listed once per RPC. */
+    async member(username: string) {
+        this.byUsername ??= this.api
+            .members()
+            .then((all) => new Map(all.map((m) => [m.user.username.toLowerCase(), m])))
+        return (await this.byUsername).get(norm(username))
     }
 
-    /** The team's private leads thread, active or archived. */
-    async leadsThread(slug: string): Promise<LeadsThread | undefined> {
-        const channel = this.channelOf(slug)
-        if (!channel) return undefined
-        const find = (list: Thread[]) => {
-            const matches = list.filter(
-                (t) => t.parent_id === channel.id && t.name === LEADS_THREAD,
-            )
-            if (matches.length > 1 || matches.some((t) => t.type !== ChannelType.PrivateThread)) {
-                throw new ServiceError(
-                    SERVICE,
-                    'THREAD_CONFLICT',
-                    false,
-                    `#${slug} has duplicate or public leads threads. Resolve them manually; the managed leads thread must be private.`,
-                )
-            }
-            return matches[0]
-        }
-
-        this.activeThreads ??= await this.api.activeThreads()
-        const active = find(this.activeThreads)
-        if (active) return { thread: active, archived: false }
-
-        let archived = this.archivedThreads.get(channel.id)
-        if (!archived) {
-            archived = await this.api.archivedPrivateThreads(channel.id)
-            this.archivedThreads.set(channel.id, archived)
-        }
-        const found = find(archived)
-        return found && { thread: found, archived: true }
+    activeThreads() {
+        return (this.active ??= this.api.activeThreads())
     }
 
-    addThread(thread: Thread) {
-        this.activeThreads?.push(thread)
+    /** Every thread named like the leads thread in the team's channel, active or archived. */
+    async leads(slug: string): Promise<APIThreadChannel[]> {
+        const channel = this.channel(slug)
+        if (!channel) return []
+        const archived = memo(this.archived, channel.id, () =>
+            this.api.archivedPrivateThreads(channel.id),
+        )
+        return [...(await this.activeThreads()), ...(await archived)].filter(
+            (t) => t.parent_id === channel.id && t.name === LEADS_THREAD,
+        )
     }
 
-    memberIds(threadId: string) {
-        let members = this.members.get(threadId)
-        if (!members) this.members.set(threadId, (members = this.api.threadMemberIds(threadId)))
-        return members
+    threadMemberIds(threadId: string) {
+        return memo(this.threadMembers, threadId, () => this.api.threadMemberIds(threadId))
     }
 
-    async activeThreadCount() {
-        this.activeThreads ??= await this.api.activeThreads()
-        return this.activeThreads.length
+    onboarding() {
+        return (this.onboardingState ??= this.api.onboarding())
+    }
+
+    setOnboarding(onboarding: APIGuildOnboarding) {
+        this.onboardingState = Promise.resolve(onboarding)
     }
 }
 
-// ============================================================
-// What the bot needs to be able to do
-// ============================================================
+/** D1, the server, and the problems that stop the bot acting at all. */
+type Loaded = { state: MembershipState; s: Server; problems: NeededChange[] }
 
 /**
- * Whether the bot is in the server with every permission in DISCORD_PERMISSIONS_REQUIRED, and
- * (for the roles an action touches) whether those roles sit below the bot's own. Every problem here
- * needs a person, and comes back with the link that fixes it.
+ * Keeps Discord in line with D1. Every operation plans against one snapshot (all reads), then
+ * either reports the plan (syncs) or, if nothing blocks it, applies its part (actions, autoFix).
  */
-async function checkBot(
-    g: Guild,
-    env: Cloudflare.Env,
-    roleNamesTouched: string[],
-    slugs: string[],
-): Promise<NeededChange[]> {
-    if (g.problems.length) return g.problems
-    const url = installUrl(env)
-    const bot = await g.api.member(g.api.botId)
-    if (!bot) {
-        return [
-            change('bot_not_in_guild', g.api.botId, `The bot isn't in the server. Add it: ${url}`),
-        ]
-    }
-
-    let permissions = BigInt(g.book.get(g.api.guildId)?.permissions ?? 0) // @everyone's role id is the guild id
-    let top = 0
-    for (const id of bot.roles) {
-        const role = g.book.get(id)
-        if (!role) continue
-        permissions |= BigInt(role.permissions)
-        top = Math.max(top, role.position)
-    }
-
-    if ((permissions & PermissionFlagsBits.Administrator) === 0n) {
-        const missing = DISCORD_PERMISSIONS_REQUIRED & ~permissions
-        if (missing) {
-            const names = permissionNames(missing).join(', ')
-            return [
-                change(
-                    'missing_permissions',
-                    names,
-                    `The bot is missing permissions: ${names}. Re-authorize it with the full set: ${url}`,
-                ),
-            ]
-        }
-    }
-
-    const problems = roleNamesTouched.flatMap((name) => {
-        const role = g.book.find(name)
-        return role && role.position >= top
-            ? [
-                  change(
-                      'role_above_bot',
-                      role.name,
-                      `Role "${role.name}" is at or above the bot's highest role, so the bot can't manage it. Drag the bot's role above it in Server Settings > Roles. Installation: ${url}`,
-                  ),
-              ]
-            : []
-    })
-
-    // Guild permissions alone don't account for category/channel overwrites.
-    // Inspect the project category and each modeled channel before any mutation.
-    const category = g.category()
-    for (const channel of g.channels.filter(
-        (c) =>
-            c.id === category?.id ||
-            (category && c.parent_id === category.id) ||
-            slugs.includes(c.name),
-    )) {
-        const effective = channelPermissions(permissions, channel, bot.roles, g.api)
-        const missing = DISCORD_PERMISSIONS_REQUIRED & CHANNEL_PERMISSIONS & ~effective
-        if (missing)
-            problems.push(
-                change(
-                    'missing_permissions',
-                    channel.id,
-                    `The bot lacks ${permissionNames(missing).join(', ')} in "${channel.name}". Fix its category/channel overwrites. Re-authorize if needed: ${url}`,
-                ),
-            )
-    }
-    return problems
-}
-
-const CHANNEL_PERMISSIONS =
-    PermissionFlagsBits.ViewChannel |
-    PermissionFlagsBits.ManageChannels |
-    PermissionFlagsBits.ManageRoles |
-    PermissionFlagsBits.ManageThreads |
-    PermissionFlagsBits.CreatePrivateThreads |
-    PermissionFlagsBits.SendMessages |
-    PermissionFlagsBits.SendMessagesInThreads |
-    PermissionFlagsBits.ReadMessageHistory |
-    PermissionFlagsBits.EmbedLinks
-
-function channelPermissions(
-    base: bigint,
-    channel: Channel,
-    roles: string[],
-    api: DiscordApi,
-): bigint {
-    if (base & PermissionFlagsBits.Administrator) return ~0n
-    const overwrites = channel.permission_overwrites ?? []
-    const apply = (allow: bigint, deny: bigint) => {
-        base = (base & ~deny) | allow
-    }
-    const everyone = overwrites.find((o) => o.id === api.guildId)
-    if (everyone) apply(BigInt(everyone.allow), BigInt(everyone.deny))
-    let allow = 0n,
-        deny = 0n
-    for (const o of overwrites.filter((o) => o.type === 0 && roles.includes(o.id))) {
-        allow |= BigInt(o.allow)
-        deny |= BigInt(o.deny)
-    }
-    apply(allow, deny)
-    const member = overwrites.find((o) => o.type === 1 && o.id === api.botId)
-    if (member) apply(BigInt(member.allow), BigInt(member.deny))
-    return base
-}
-
-// ============================================================
-// Working out which roles someone should have
-// ============================================================
-
-/** The roles in `names` that don't exist in the server yet, as (blocking) changes to make. */
-const missingRoleChanges = (book: RoleBook, names: string[], teamId?: string): NeededChange[] =>
-    names
-        .filter((n) => !book.find(n))
-        .map((n) => change('create_role', n, `Role "${n}" doesn't exist`, { teamId }))
-
-/** Where a member's roles differ from `wanted`, as changes. Missing roles come with the change that creates them. */
-function diffChanges(book: RoleBook, held: Set<string>, wanted: Wanted, ctx: Ids): NeededChange[] {
-    const out: NeededChange[] = []
-    for (const [name, shouldHave] of wanted) {
-        const role = book.find(name)
-        if (shouldHave) {
-            if (!role) out.push(...missingRoleChanges(book, [name], ctx.teamId))
-            if (!role || !held.has(role.id)) {
-                out.push(change('add_role', name, `Should have role "${name}"`, ctx))
-            }
-        } else if (role && held.has(role.id)) {
-            out.push(change('remove_role', name, `Should not have role "${name}"`, ctx))
-        }
-    }
-    return out
-}
-
-// ============================================================
-// Channels, leads threads and onboarding
-// ============================================================
-
-async function ensureCategory(g: Guild): Promise<Channel> {
-    const existing = g.category()
-    if (existing) return existing
-    const created = await g.api.createChannel(
-        { name: CATEGORY_NAME, type: ChannelType.GuildCategory },
-        'Created by the team service',
-    )
-    g.channels.push(created)
-    return created
-}
-
-/** Created with no overwrites of its own, so it stays synced to the category's (standard Discord) permissions. */
-async function ensureChannel(g: Guild, team: Team): Promise<Channel> {
-    const existing = g.channelOf(team.teamSlug)
-    if (existing) return existing
-    const category = await ensureCategory(g)
-    const created = await g.api.createChannel(
-        {
-            name: team.teamSlug,
-            type: ChannelType.GuildText,
-            parent_id: category.id,
-            topic: `${team.name}'s project channel`,
-        },
-        `Team channel for ${team.name}`,
-    )
-    g.channels.push(created)
-    return created
-}
-
-async function ensureThread(g: Guild, team: Team): Promise<LeadsThread> {
-    const existing = await g.leadsThread(team.teamSlug)
-    if (existing) return existing
-    const channel = g.channelOf(team.teamSlug)
-    if (!channel) {
-        throw new ServiceError(
-            SERVICE,
-            'CHANNEL_MISSING',
-            false,
-            `#${team.teamSlug} does not exist`,
-        )
-    }
-    const thread = await g.api.createPrivateThread(
-        channel.id,
-        LEADS_THREAD,
-        `Leads thread for ${team.name}`,
-    )
-    g.addThread(thread)
-    return { thread, archived: false }
-}
-
-/** Puts a lead in (or takes them out of) the team's leads thread. Removing does nothing if there's no thread. */
-async function setLeadsMember(g: Guild, team: Team, discordId: string, shouldBeIn: boolean) {
-    const found = await g.leadsThread(team.teamSlug)
-    if (!found) {
-        if (shouldBeIn)
-            throw new ServiceError(
-                SERVICE,
-                'THREAD_MISSING',
-                false,
-                `#${team.teamSlug} has no leads thread`,
-            )
-        return
-    }
-
-    const members = await g.memberIds(found.thread.id)
-    if (members.has(discordId) === shouldBeIn) return
-    if (found.archived) {
-        await g.api.unarchiveThread(found.thread.id, 'Updating leads')
-        found.archived = false
-    }
-    const done = shouldBeIn
-        ? await g.api.addThreadMember(found.thread.id, discordId)
-        : await g.api.removeThreadMember(found.thread.id, discordId)
-    if (shouldBeIn && !done) throw notInGuildError(discordId)
-    if (shouldBeIn) members.add(discordId)
-    else members.delete(discordId)
-}
-
-/** The team's channel, category, leads thread and role entities, as changes to make. */
-async function entityChanges(
-    g: Guild,
-    team: Team,
-    opts: { thread: boolean },
-): Promise<NeededChange[]> {
-    const ids = { teamId: team.id }
-    const changes = missingRoleChanges(g.book, teamRoleNames(team), team.id)
-    const category = g.category()
-    if (!category)
-        changes.push(
-            change(
-                'create_category',
-                CATEGORY_NAME,
-                `Category "${CATEGORY_NAME}" doesn't exist`,
-                ids,
-            ),
-        )
-
-    const channel = g.channelOf(team.teamSlug)
-    if (!channel) {
-        changes.push(
-            change(
-                'create_team_channel',
-                team.teamSlug,
-                `Channel #${team.teamSlug} doesn't exist`,
-                ids,
-            ),
-        )
-    } else if (category && channel.parent_id !== category.id) {
-        changes.push(
-            change(
-                'move_channel',
-                team.teamSlug,
-                `#${team.teamSlug} should be in "${CATEGORY_NAME}"`,
-                ids,
-            ),
-        )
-    }
-    if (opts.thread && !(await g.leadsThread(team.teamSlug))) {
-        changes.push(
-            change(
-                'create_leads_thread',
-                team.teamSlug,
-                `#${team.teamSlug} has no private "${LEADS_THREAD}" thread`,
-                ids,
-            ),
-        )
-    }
-    const found = await g.leadsThread(team.teamSlug)
-    if (found && found.thread.thread_metadata?.invitable !== false) {
-        changes.push(
-            change(
-                'secure_leads_thread',
-                team.teamSlug,
-                `Disable member invitations in #${team.teamSlug}'s private leads thread`,
-                ids,
-            ),
-        )
-    }
-    return changes
-}
-
-const optionTitle = (team: Pick<Team, 'name'>) => team.name.slice(0, 50)
-const managedPrompt = (o: APIGuildOnboarding) =>
-    o.prompts.find((p) => p.title === ONBOARDING_PROMPT)
-
-/** Validate names and Discord's hard entity limits before provisioning starts. */
-function identityChanges(g: Guild, teams: Team[]): NeededChange[] {
-    const out: NeededChange[] = []
-    const problem = (target: string, reason: string) =>
-        out.push(change('setup_conflict', target, reason))
-    const roleOwners = new Map<string, string>()
-    for (const name of [
-        '@everyone',
-        MEMBER_ROLE,
-        EXEC_BOARD_ROLE,
-        ...execRoles,
-        ...rankRoleNames(),
-    ])
-        roleOwners.set(norm(name), 'shared roles')
-    for (const team of teams) {
-        if (team.teamSlug.length > 100 || !team.teamSlug)
-            problem(team.id, 'Team slug must contain 1–100 characters')
-        for (const name of teamRoleNames(team)) {
-            const owner = roleOwners.get(norm(name))
-            if (owner)
-                problem(
-                    name,
-                    `Discord role "${name}" collides between ${owner} and ${team.name}. Rename the team; role names are limited to 100 characters.`,
-                )
-            roleOwners.set(norm(name), team.name)
-        }
-    }
-    for (const name of roleOwners.keys()) {
-        if (g.book.ambiguous(name))
-            problem(
-                name,
-                `Multiple Discord roles named "${name}" exist. Rename the duplicates before managing access.`,
-            )
-    }
-    const titles = teams.map(optionTitle)
-    if (new Set(titles).size !== titles.length)
-        problem(
-            ONBOARDING_PROMPT,
-            'Team names collide after the 50-character onboarding option limit. Rename them.',
-        )
-    if (
-        g.channels.filter(
-            (c) => c.type === ChannelType.GuildCategory && norm(c.name) === norm(CATEGORY_NAME),
-        ).length > 1
-    ) {
-        problem(
-            CATEGORY_NAME,
-            'Multiple Project Channels categories exist. Rename the extra categories.',
-        )
-    }
-    for (const team of teams) {
-        if (
-            g.channels.filter((c) => c.type === ChannelType.GuildText && c.name === team.teamSlug)
-                .length > 1
-        ) {
-            problem(
-                team.teamSlug,
-                'Multiple channels match this team slug. Resolve the ambiguity before provisioning.',
-            )
-        }
-    }
-    return out
-}
-
-async function setupChanges(
-    g: Guild,
-    teams: Team[],
-    onboarding: APIGuildOnboarding,
-    planned: {
-        roles: string[]
-        channels: string[]
-        category: boolean
-        options: string[]
-        removeOptions?: string[]
-        threads?: string[]
-    },
-): Promise<NeededChange[]> {
-    const out = identityChanges(g, teams)
-    const problem = (target: string, reason: string) =>
-        out.push(change('setup_conflict', target, reason))
-    const rolesToCreate = new Set(planned.roles.filter((n) => !g.book.find(n)).map(norm)).size
-    if (g.book.size + rolesToCreate > 250)
-        problem('roles', 'Discord role limit (250) would be exceeded. Free up roles manually.')
-    const channelsToCreate = new Set(planned.channels.filter((slug) => !g.channelOf(slug))).size
-    const category = g.category()
-    if (g.channels.length + channelsToCreate + Number(planned.category && !category) > 500) {
-        problem(
-            'channels',
-            'Discord channel limit (500) would be exceeded. Free up channels manually.',
-        )
-    }
-    const movingIn = new Set(
-        planned.channels.filter(
-            (slug) => !category || g.channelOf(slug)?.parent_id !== category.id,
-        ),
-    ).size
-    const children = category ? g.channels.filter((c) => c.parent_id === category.id).length : 0
-    if (children + movingIn > 50)
-        problem(
-            CATEGORY_NAME,
-            'Project Channels would exceed Discord’s 50-channel category limit. Reorganize the category manually.',
-        )
-    const prompt = managedPrompt(onboarding)
-    const kept =
-        prompt?.options
-            .filter((o) => !planned.removeOptions?.includes(o.title))
-            .map((o) => o.title) ?? []
-    const optionCount = new Set([...kept, ...planned.options]).size
-    if (optionCount > 50)
-        problem(
-            ONBOARDING_PROMPT,
-            'The follow-projects question would exceed 50 options. Split the question manually.',
-        )
-    if (!prompt && planned.options.length && onboarding.prompts.length >= 15)
-        problem(ONBOARDING_PROMPT, 'Discord’s 15 onboarding prompts are already in use.')
-    let newThreads = 0
-    for (const slug of new Set(planned.threads)) {
-        if (!(await g.leadsThread(slug))) newThreads++
-    }
-    if (newThreads && (await g.activeThreadCount()) + newThreads > 1000) {
-        problem(
-            'threads',
-            'Discord’s 1,000 active-thread limit would be exceeded. Archive unused threads manually.',
-        )
-    }
-    return out
-}
-
-/** Onboarding, or the change explaining why it can't be edited. Retryable failures throw. */
-async function loadOnboarding(g: Guild): Promise<APIGuildOnboarding | NeededChange> {
-    if (!g.features.includes('COMMUNITY')) {
-        return change(
-            'onboarding_unavailable',
-            'onboarding',
-            `Enable Community in Server Settings before configuring project onboarding. Installation: ${installUrl({ DISCORD_APP_ID: g.api.botId })}`,
-        )
-    }
-    try {
-        const onboarding = await g.api.onboarding()
-        if (onboarding.prompts.filter((p) => p.title === ONBOARDING_PROMPT).length > 1) {
-            return change(
-                'setup_conflict',
-                ONBOARDING_PROMPT,
-                'Multiple project-following questions exist. Rename the duplicate questions before syncing.',
-            )
-        }
-        return onboarding
-    } catch (e) {
-        if (!(e instanceof ServiceError) || e.retryable) throw e
-        return change(
-            'onboarding_unavailable',
-            'onboarding',
-            `Server onboarding can't be edited (${e.message}). Enable Community and grant Manage Server/Manage Roles. Installation: ${installUrl({ DISCORD_APP_ID: g.api.botId })}`,
-        )
-    }
-}
-
-const onboardingProblem = (o: APIGuildOnboarding | NeededChange): o is NeededChange => 'kind' in o
-
-/** The "follow a project" option for each team, and options for teams that no longer exist. */
-function onboardingChanges(g: Guild, o: APIGuildOnboarding, teams: Team[]): NeededChange[] {
-    const options = managedPrompt(o)?.options ?? []
-    const changes: NeededChange[] = []
-    for (const team of teams) {
-        const channel = g.channelOf(team.teamSlug)
-        const option = options.find((opt) => opt.title === optionTitle(team))
-        if (
-            !option ||
-            option.role_ids.length ||
-            (channel && (option.channel_ids.length !== 1 || option.channel_ids[0] !== channel.id))
-        ) {
-            changes.push(
-                change(
-                    'set_onboarding_option',
-                    team.name,
-                    `Onboarding "${ONBOARDING_PROMPT}" should offer ${team.name}`,
-                    { teamId: team.id },
-                ),
-            )
-        }
-    }
-    const titles = new Set(teams.map(optionTitle))
-    for (const opt of options) {
-        if (!titles.has(opt.title)) {
-            changes.push(
-                change(
-                    'remove_onboarding_option',
-                    opt.title,
-                    `Onboarding option "${opt.title}" has no team`,
-                ),
-            )
-        }
-    }
-    return changes
-}
-
-// Snowflake-shaped id for a prompt Discord hasn't seen yet
-const newSnowflake = () => ((BigInt(Date.now()) - 1420070400000n) << 22n).toString()
-
-const toRequestPrompt = (p: APIGuildOnboardingPrompt): RESTAPIGuildOnboardingPrompt => ({
-    id: p.id,
-    title: p.title,
-    type: p.type,
-    single_select: p.single_select,
-    required: p.required,
-    in_onboarding: p.in_onboarding,
-    options: p.options.map((o) => ({
-        id: o.id,
-        title: o.title,
-        description: o.description,
-        channel_ids: o.channel_ids,
-        role_ids: o.role_ids,
-        emoji_id: o.emoji?.id ?? undefined,
-        emoji_name: o.emoji?.name ?? undefined,
-        emoji_animated: o.emoji?.animated ?? undefined,
-    })),
-})
-
-/**
- * Adds/replaces the "follow" option for each team in `add` and drops options titled in `remove`, in
- * one read-modify-write (Discord replaces every prompt on a write). Other prompts are sent back as they were.
- */
-async function applyOnboarding(g: Guild, add: Team[], remove: string[]) {
-    const current = await g.api.onboarding()
-    const prompts = current.prompts.map(toRequestPrompt)
-    let ours = prompts.find((p) => p.title === ONBOARDING_PROMPT)
-    if (!ours) {
-        ours = {
-            id: newSnowflake(),
-            title: ONBOARDING_PROMPT,
-            type: 0, // multiple choice
-            single_select: false,
-            required: false,
-            in_onboarding: true,
-            options: [],
-        }
-        prompts.push(ours)
-    }
-
-    ours.options = ours.options.filter((o) => !remove.includes(o.title))
-    for (const team of add) {
-        const channel = g.channelOf(team.teamSlug)
-        if (!channel)
-            throw new ServiceError(
-                SERVICE,
-                'CHANNEL_MISSING',
-                false,
-                `#${team.teamSlug} does not exist`,
-            )
-        const option = { title: optionTitle(team), channel_ids: [channel.id], role_ids: [] }
-        const i = ours.options.findIndex((o) => o.title === option.title)
-        if (i >= 0) ours.options[i] = { ...ours.options[i], ...option }
-        else ours.options.push(option)
-    }
-
-    // A question needs at least one answer
-    const next = ours.options.length ? prompts : prompts.filter((p) => p !== ours)
-    if (JSON.stringify(next) === JSON.stringify(current.prompts.map(toRequestPrompt))) return
-    await g.api.putOnboarding({ prompts: next }, 'Team projects changed')
-}
-
-// ============================================================
-// The service
-// ============================================================
-
-/** A member of the server: their user id (not the username D1 stores) and the role ids they hold. */
-type Reach = { memberId: string; held: Set<string> }
-const isProblem = (r: Reach | NeededChange): r is NeededChange => 'kind' in r
-
 export class DiscordService extends Service {
     readonly name = SERVICE
 
     private readonly api = new DiscordApi(this.env)
-    private snapshot?: Promise<MembershipState>
+    // Only context D1 cannot recover: a deleted team's channel and updateUser's old account.
+    private readonly context = new WeakMap<NeededChange, { slug?: string; member?: string }>()
+    private loaded?: Promise<Loaded>
 
-    private state() {
-        return (this.snapshot ??= this.db.getState())
-    }
-
-    private async teams() {
-        return (await this.state()).teams
-    }
-
-    // ---------- D1 reads (through this.db; this class never writes) ----------
-
-    /** All of one user's assignments, across every team (shared roles like Leads depend on all of them). */
-    private async getRows(userId: string): Promise<TeamUser[]> {
-        return (await this.state()).assignments.filter((a) => a.userId === userId)
-    }
-
-    // ---------- Reaching a member ----------
-
-    /** Finds the member in the server by their Discord username, or says why they can't be reached. */
-    private async reach(user: User): Promise<Reach | NeededChange> {
-        const ids = { userId: user.id }
-        if (!user.discordId) {
-            return change(
-                'user_missing_discord_id',
-                user.id,
-                `User ${user.id} has no Discord username in D1`,
-                ids,
-            )
+    private change(
+        kind: Kind,
+        target: string,
+        reason: string,
+        ctx: { team?: Team; user?: User; member?: string; slug?: string } = {},
+    ): NeededChange {
+        const info: KindInfo = kinds[kind]
+        const change = {
+            service: SERVICE,
+            kind,
+            target,
+            reason,
+            ...(ctx.team && { teamId: ctx.team.id }),
+            ...(ctx.user && { userId: ctx.user.id }),
+            fixable: !info.manual,
+            blocking: !!info.blocking,
         }
-        const member = await this.api.findMember(user.discordId)
-        if (!member) {
-            return change(
-                'user_not_in_guild',
-                user.discordId,
-                `Discord user "${user.discordId}" isn't in the server (they haven't joined, or the username in D1 is wrong)`,
-                ids,
-            )
-        }
-        return { memberId: member.user.id, held: new Set(member.roles) }
+        this.context.set(change, { slug: ctx.slug ?? ctx.team?.teamSlug, member: ctx.member })
+        return change
     }
 
-    /** A reach failure as drift: a person who hasn't joined yet doesn't stop anything. */
-    private drift(problem: NeededChange, user: User): NeededChange[] {
-        return hasEnded(user) ? [] : [{ ...problem, blocking: false }]
+    /** Duplicates collapse; the same role on two Discord accounts (updateUser) doesn't. */
+    private dedupe(changes: NeededChange[]) {
+        const key = (c: NeededChange) =>
+            [c.kind, c.target, c.userId, c.teamId, this.context.get(c)?.member].join('|')
+        return [...new Map(changes.map((c) => [key(c), c])).values()]
     }
 
-    // ---------- Applying a wanted list to one member ----------
-
-    /** Gives the member every role marked true. Roles must already exist (never creates them). */
-    private async grant(g: Guild, r: Reach, wanted: Wanted, reason: string) {
-        for (const [name, shouldHave] of wanted) {
-            if (!shouldHave) continue
-            const role = g.book.find(name)
-            if (!role) throw roleMissing(name)
-            if (r.held.has(role.id)) continue
-            if (!(await this.api.addRole(r.memberId, role.id, reason)))
-                throw notInGuildError(r.memberId)
-            r.held.add(role.id)
-        }
-    }
-
-    /** Takes away every role marked false that the member has. Missing roles are skipped. */
-    private async revoke(g: Guild, r: Reach, wanted: Wanted, reason: string) {
-        for (const [name, shouldHave] of wanted) {
-            if (shouldHave) continue
-            const role = g.book.find(name)
-            if (!role || !r.held.has(role.id)) continue
-            await this.api.removeRole(r.memberId, role.id, reason)
-            r.held.delete(role.id)
-        }
-    }
-
-    /** Problems with the bot itself or the roles an action touches. Empty if it can go ahead. */
-    private async preflight(g: Guild, touched: string[] = [], extraTeams: Team[] = []) {
-        const teams = [
-            ...new Map([...(await this.teams()), ...extraTeams].map((t) => [t.id, t])).values(),
-        ]
-        const problems = await checkBot(
-            g,
-            this.env,
-            touched,
-            teams.map((t) => t.teamSlug),
-        )
-        if (problems.length) return problems
-        problems.push(...identityChanges(g, teams))
-        if (problems.length) return problems
-        const url = installUrl(this.env)
-        try {
-            const app = await this.api.application()
-            if (
-                !(
-                    (app.flags ?? 0) &
-                    (ApplicationFlags.GatewayGuildMembers |
-                        ApplicationFlags.GatewayGuildMembersLimited)
+    private load(): Promise<Loaded> {
+        return (this.loaded ??= (async () => {
+            const { api } = this
+            const state = await this.db.getState()
+            const setup = (target: string, reason: string) =>
+                this.change('bot_setup', target, `${reason} Install link: ${installUrl(api.botId)}`)
+            try {
+                const [guild, channels, bot, app] = await Promise.all([
+                    api.guild(),
+                    api.channels(),
+                    api.member(api.botId),
+                    api.application(),
+                ])
+                const held = guild.roles.filter(
+                    (r) => r.id === guild.id || bot?.roles.includes(r.id),
                 )
-            ) {
-                return [
-                    change(
-                        'members_intent_required',
-                        'Server Members Intent',
-                        `Enable Server Members Intent at https://discord.com/developers/applications/${this.api.botId}/bot (apply for approval if required). This is separate from OAuth permissions: ${url}`,
-                    ),
-                ]
-            }
-            // Exercise the read paths that membership removals/updates will need before changing roles.
-            for (const team of teams) {
-                const found = await g.leadsThread(team.teamSlug)
-                if (found) await g.memberIds(found.thread.id)
-            }
-        } catch (e) {
-            if (!(e instanceof ServiceError) || e.retryable) throw e
-            problems.push(
-                change(
-                    e.code === 'THREAD_CONFLICT' ? 'setup_conflict' : 'missing_permissions',
-                    'thread access',
-                    `Cannot inspect leads-thread membership (${e.message}). Check channel access and Server Members Intent at https://discord.com/developers/applications/${this.api.botId}/bot. Installation: ${url}`,
-                ),
-            )
-        }
-        return problems
-    }
+                const base = held.reduce((p, r) => p | BigInt(r.permissions), 0n)
+                const admin = (base & PermissionFlagsBits.Administrator) !== 0n
+                const missing = (perms: bigint) =>
+                    admin ? 0n : DISCORD_PERMISSIONS_REQUIRED & ~perms
+                const s = new Server(
+                    api,
+                    guild.roles,
+                    channels,
+                    guild.features.includes(GuildFeature.Community),
+                    Math.max(0, ...held.map((r) => r.position)),
+                )
 
-    // ---------- Users and teams ----------
-
-    async addUserToTeam(
-        user: User,
-        team: Team,
-        vertical: Vertical,
-        isLead: boolean,
-    ): Promise<ServiceResult> {
-        const rows = withAssignment(await this.getRows(user.id), {
-            userId: user.id,
-            teamId: team.id,
-            vertical,
-            isLead,
-        })
-        const wanted = teamScopeWanted(team, rows, execKeep(user))
-        const isTeamLead = isLeadOf(rows, team.id) // a lead in any of their verticals here
-
-        // Checks first. Nothing is changed until all of them pass (no partial configs).
-        const g = await Guild.load(this.api)
-        if (g.problems.length) return blocked(g.problems)
-        const reach = await this.reach(user)
-        const needed = [
-            ...(await this.preflight(
-                g,
-                wanted.map(([name]) => name),
-            )),
-            ...(isProblem(reach) ? [reach] : []),
-            ...missingRoleChanges(g.book, wantedNames(wanted), team.id),
-            ...(await entityChanges(g, team, { thread: isTeamLead })),
-        ]
-        if (isBlocked(needed) || isProblem(reach)) return blocked(needed)
-
-        const wasMember = reach.held.has(g.book.find(team.name)!.id)
-        const reason = `Added to ${team.name} / ${vertical}`
-        // Grants first so a lead <-> fellow swap never leaves someone without a role if it fails halfway
-        await this.grant(g, reach, wanted, reason)
-        await this.revoke(g, reach, wanted, reason)
-        await setLeadsMember(g, team, reach.memberId, isTeamLead)
-        // Only for someone new to the team, so re-running (or adding a second vertical) doesn't re-welcome them
-        if (!wasMember) {
-            // Cosmetic: access is already set up, so a failed welcome mustn't make the action fail
-            await this.welcome(g, team, reach.memberId, vertical, isLead).catch((e) =>
-                console.warn(`Discord welcome for ${user.id} in #${team.teamSlug} failed`, e),
-            )
-        }
-        return ok(needed)
-    }
-
-    private async welcome(
-        g: Guild,
-        team: Team,
-        discordId: string,
-        vertical: Vertical,
-        isLead: boolean,
-    ) {
-        const channel = g.channelOf(team.teamSlug)!
-        await this.api.sendMessage(channel.id, {
-            content: `<@${discordId}>`,
-            allowed_mentions: { users: [discordId] },
-            embeds: [
-                {
-                    title: `Welcome to ${team.name}!`,
-                    description:
-                        `<@${discordId}> just joined as a **${verticalLabel(vertical)} ${isLead ? 'Lead' : 'Fellow'}**. ` +
-                        `Say hi and introduce yourself!`,
-                    color: WELCOME_COLOR,
-                    footer: { text: 'Longhorn Developers' },
-                    timestamp: new Date().toISOString(),
-                },
-            ],
-        })
-    }
-
-    async removeUserFromTeam(user: User, team: Team): Promise<ServiceResult> {
-        const g = await Guild.load(this.api)
-        if (g.problems.length) return blocked(g.problems)
-        const reach = await this.reach(user)
-        if (isProblem(reach)) return ok() // can't be in the server's roles, so nothing to remove
-
-        // Same whether or not the DB rows for this team are already gone
-        const rows = (await this.getRows(user.id)).filter((r) => r.teamId !== team.id)
-        const wanted = teamScopeWanted(team, rows, execKeep(user))
-
-        const gate = await this.preflight(
-            g,
-            wanted.map(([name]) => name),
-        )
-        if (gate.length) return blocked(gate)
-
-        await this.revoke(g, reach, wanted, `Removed from ${team.name}`)
-        await setLeadsMember(g, team, reach.memberId, false)
-        return ok()
-    }
-
-    // ---------- Onboarding / deactivation ----------
-
-    // Only `discord` (the user's Discord username) is used here. name/email/github are for other services.
-    async onboardUser(
-        _name: string,
-        _email: string,
-        _github: string | undefined,
-        discord: string,
-    ): Promise<ServiceResult> {
-        const g = await Guild.load(this.api)
-        const needed = await this.preflight(g, [MEMBER_ROLE])
-        if (needed.length) return blocked(needed)
-        needed.push(...missingRoleChanges(g.book, [MEMBER_ROLE]))
-
-        const member = await this.api.findMember(discord)
-        if (!member) {
-            needed.push(
-                change(
-                    'user_not_in_guild',
-                    discord,
-                    `Discord user "${discord}" isn't in the server (they haven't joined, or the username is wrong)`,
-                ),
-            )
-        }
-        if (isBlocked(needed) || !member) return blocked(needed)
-
-        await this.grant(
-            g,
-            { memberId: member.user.id, held: new Set(member.roles) },
-            [[MEMBER_ROLE, true]],
-            'Onboarded',
-        )
-        return ok(needed)
-    }
-
-    async deactivateUser(user: User): Promise<ServiceResult> {
-        const g = await Guild.load(this.api)
-        if (g.problems.length) return blocked(g.problems)
-        const reach = await this.reach(user)
-        if (isProblem(reach)) return ok()
-
-        // Checked against every team, so it doesn't matter whether the user's team_users rows still exist
-        const teams = await this.teams()
-        const managed = managedNames(teams)
-        const toRemove = [...reach.held].filter((id) => {
-            const name = g.book.nameOf(id)
-            return !!name && managed.has(norm(name))
-        })
-
-        const gate = await this.preflight(
-            g,
-            toRemove.map((id) => g.book.nameOf(id)!),
-        )
-        if (gate.length) return blocked(gate)
-
-        for (const roleId of toRemove)
-            await this.api.removeRole(reach.memberId, roleId, 'Deactivated')
-        for (const team of teams) await setLeadsMember(g, team, reach.memberId, false)
-        return ok()
-    }
-
-    async updateUser(before: User, after: User): Promise<ServiceResult> {
-        if (before.discordId === after.discordId) return ok() // nothing Discord cares about changed
-        const g = await Guild.load(this.api)
-        if (g.problems.length) return blocked(g.problems)
-        const old = await this.reach(before)
-        if (isProblem(old)) return ok() // no old account to move from; syncUser will report what's missing
-
-        const next = await this.reach(after)
-        if (isProblem(next)) return blocked([next]) // nothing changed
-        // Correcting capitalization or a leading @ can resolve to the very same account.
-        // Moving access to itself would otherwise remove all its roles and leads memberships.
-        if (old.memberId === next.memberId) return ok()
-
-        const teams = await this.teams()
-        const managed = managedNames(teams)
-        const toMove = [...old.held].filter((id) => {
-            const name = g.book.nameOf(id)
-            return !!name && managed.has(norm(name))
-        })
-        const gate = await this.preflight(
-            g,
-            toMove.map((id) => g.book.nameOf(id)!),
-        )
-        if (gate.length) return blocked(gate)
-
-        const rows = await this.getRows(after.id)
-        const needed: NeededChange[] = []
-        for (const team of teams.filter((t) => isLeadOf(rows, t.id))) {
-            needed.push(...(await entityChanges(g, team, { thread: true })))
-        }
-        if (isBlocked(needed)) return blocked(needed)
-        for (const roleId of toMove) {
-            if (next.held.has(roleId)) continue
-            if (!(await this.api.addRole(next.memberId, roleId, 'Discord account changed'))) {
-                throw notInGuildError(next.memberId)
-            }
-        }
-        for (const team of teams) {
-            if (!isLeadOf(rows, team.id)) continue
-            await setLeadsMember(g, team, next.memberId, true)
-            await setLeadsMember(g, team, old.memberId, false)
-        }
-        for (const roleId of toMove)
-            await this.api.removeRole(old.memberId, roleId, 'Discord account changed')
-        return ok()
-    }
-
-    // ---------- Exec ----------
-
-    async makeExec(
-        user: User,
-        execRole: ExecRole,
-        previousRole?: ExecRole,
-    ): Promise<ServiceResult> {
-        const wanted = execWanted(execRole)
-        // Moving between exec roles: also drop what only the old one gave (the new one and their teams still count)
-        if (previousRole && previousRole !== execRole) {
-            const rows = await this.getRows(user.id)
-            wanted.push(...this.execRoleLeftBehind(previousRole, rows, execKeep(user)))
-        }
-
-        const g = await Guild.load(this.api)
-        if (g.problems.length) return blocked(g.problems)
-        const reach = await this.reach(user)
-
-        const needed = [
-            ...(await this.preflight(
-                g,
-                wanted.map(([name]) => name),
-            )),
-            ...(isProblem(reach) ? [reach] : []),
-            ...missingRoleChanges(g.book, wantedNames(wanted)),
-        ]
-        if (isBlocked(needed) || isProblem(reach)) return blocked(needed)
-
-        await this.grant(g, reach, wanted, `Made ${execRole}`)
-        if (previousRole)
-            await this.revoke(g, reach, wanted, `Moved from ${previousRole} to ${execRole}`)
-        return ok(needed)
-    }
-
-    /** They're no longer exec: everything `execRole` gave them goes, except what their team assignments still justify. */
-    async removeExec(user: User, execRole: ExecRole): Promise<ServiceResult> {
-        const g = await Guild.load(this.api)
-        if (g.problems.length) return blocked(g.problems)
-        const reach = await this.reach(user)
-        if (isProblem(reach)) return ok()
-
-        const wanted: Wanted = [
-            [EXEC_BOARD_ROLE, false],
-            ...this.execRoleLeftBehind(execRole, await this.getRows(user.id), new Set()),
-        ]
-
-        const gate = await this.preflight(
-            g,
-            wanted.map(([name]) => name),
-        )
-        if (gate.length) return blocked(gate)
-
-        await this.revoke(g, reach, wanted, `No longer ${execRole}`)
-        return ok()
-    }
-
-    /** The roles `execRole` gave that should go (marked false): itself, and Leads roles nothing else justifies. `keep` is what still justifies them. */
-    private execRoleLeftBehind(execRole: ExecRole, rows: TeamUser[], keep: Set<string>): Wanted {
-        const wanted: Wanted = [[execRole, false]]
-        const vertical = execLeadVertical[execRole]
-        if (vertical) {
-            const leadName = roleNames.verticalRank(vertical, true)
-            if (!rows.some((r) => r.isLead) && !keep.has(norm(LEAD_ROLE)))
-                wanted.push([LEAD_ROLE, false])
-            if (
-                !rows.some((r) => r.vertical === vertical && r.isLead) &&
-                !keep.has(norm(leadName))
-            ) {
-                wanted.push([leadName, false])
-            }
-        }
-        return wanted
-    }
-
-    // ---------- Teams ----------
-
-    async createTeam(team: Team): Promise<ServiceResult> {
-        const g = await Guild.load(this.api)
-
-        // Check everything this will touch before creating anything
-        const needed = await this.preflight(g, teamRoleNames(team))
-        if (needed.length) return blocked(needed)
-        const onboarding = await loadOnboarding(g)
-        if (onboardingProblem(onboarding)) needed.push(onboarding)
-        else
-            needed.push(
-                ...(await setupChanges(g, await this.teams(), onboarding, {
-                    roles: teamRoleNames(team),
-                    channels: [team.teamSlug],
-                    category: true,
-                    options: [optionTitle(team)],
-                    threads: [team.teamSlug],
-                })),
-            )
-        if (needed.length) return blocked(needed)
-
-        const [teamRoleName, ...verticalRoleNames] = teamRoleNames(team)
-        if (!g.book.find(teamRoleName)) await this.createRole(g, teamRoleName)
-        for (const name of verticalRoleNames) {
-            if (!g.book.find(name)) await this.createRole(g, name)
-        }
-
-        const channel = await ensureChannel(g, team)
-        const category = await ensureCategory(g)
-        if (channel.parent_id !== category.id)
-            await this.api.moveChannel(
-                channel.id,
-                category.id,
-                'Team channels live in the project category',
-            )
-        const leads = await ensureThread(g, team)
-        if (leads.thread.thread_metadata?.invitable !== false)
-            await this.api.secureThread(leads.thread.id)
-        await applyOnboarding(g, [team], [])
-        return ok()
-    }
-
-    private async createRole(g: Guild, name: string): Promise<Role> {
-        const role = await this.api.createRole(name, 'Created by the team service')
-        g.book.add(role)
-        return role
-    }
-
-    async deleteTeam(team: Team): Promise<ServiceResult> {
-        const g = await Guild.load(this.api)
-        const gate = await this.preflight(g, teamRoleNames(team), [team])
-        if (gate.length) return blocked(gate)
-        const onboarding = await loadOnboarding(g)
-        if (onboardingProblem(onboarding)) return blocked([onboarding])
-        const leads = await g.leadsThread(team.teamSlug)
-        const members = leads ? await g.memberIds(leads.thread.id) : new Set<string>()
-
-        // Preserve the conversation, but revoke the deleted team's private access.
-        for (const id of members) {
-            if (id !== this.api.botId) await setLeadsMember(g, team, id, false)
-        }
-
-        // Deleting a role also takes it off everyone who had it
-        for (const name of teamRoleNames(team)) {
-            const role = g.book.find(name)
-            if (!role) continue
-            await this.api.deleteRole(role.id, 'Team deleted')
-            g.book.remove(role)
-        }
-
-        if (managedPrompt(onboarding)?.options.some((o) => o.title === optionTitle(team))) {
-            await applyOnboarding(g, [], [optionTitle(team)])
-        }
-
-        // Channels are never deleted for you
-        const channel = g.channelOf(team.teamSlug)
-        return ok(channel ? [this.deleteChannelChange(channel)] : [])
-    }
-
-    private deleteChannelChange(channel: Channel, reason?: string) {
-        return change(
-            'delete_channel',
-            channel.id,
-            reason ??
-                `Optional: delete #${channel.name} and its leads thread, since its team was deleted. Only do this if you're sure.`,
-        )
-    }
-
-    // ---------- Syncs: report only, change nothing ----------
-
-    /** The team's roles, channel and thread, plus whether each of its D1 members has the right roles for it. */
-    async syncTeam(team: Team): Promise<ServiceResult> {
-        const g = await Guild.load(this.api)
-        const gate = await this.preflight(g, teamRoleNames(team))
-        if (gate.length) return ok(gate)
-
-        const changes = await entityChanges(g, team, { thread: true })
-        const onboarding = await loadOnboarding(g)
-        if (onboardingProblem(onboarding)) changes.push(onboarding)
-        else
-            changes.push(
-                ...onboardingChanges(g, onboarding, [team]).filter(
-                    (c) => c.kind === 'set_onboarding_option',
-                ),
-            )
-
-        const state = await this.state()
-        const rowsByUser = groupRows(state.assignments)
-        const resolved = new Map<string, string>() // D1 user id -> Discord user id, for everyone found in the server
-        for (const user of state.users) {
-            const rows = hasEnded(user) ? [] : (rowsByUser.get(user.id) ?? [])
-            const reach = await this.reach(user)
-            if (isProblem(reach)) {
-                changes.push(...this.drift(reach, user))
-                continue
-            }
-            resolved.set(user.id, reach.memberId)
-            const wanted = teamScopeWanted(team, rows, execKeep(user))
-            changes.push(
-                ...diffChanges(g.book, reach.held, wanted, { userId: user.id, teamId: team.id }),
-            )
-        }
-        changes.push(...(await this.leadsThreadChanges(g, team, state.users, rowsByUser, resolved)))
-        return ok(changes)
-    }
-
-    /** One user's roles across every team, plus Members and exec roles. Also finds roles they shouldn't have. */
-    async syncUser(user: User): Promise<ServiceResult> {
-        const g = await Guild.load(this.api)
-        const gate = await this.preflight(g)
-        if (gate.length) return ok(gate)
-
-        const [rows, teams] = await Promise.all([this.getRows(user.id), this.teams()])
-        const reach = await this.reach(user)
-        const changes = await this.userChanges(g, user, rows, teams, reach)
-
-        if (!isProblem(reach)) {
-            for (const team of teams) {
-                if (!hasEnded(user) && isLeadOf(rows, team.id)) {
-                    changes.push(...(await entityChanges(g, team, { thread: true })))
+                const problems: NeededChange[] = []
+                if (!bot) problems.push(setup(api.botId, "The bot isn't in the server."))
+                else if (missing(base)) {
+                    const names = permissionNames(missing(base)).join(', ')
+                    problems.push(setup('permissions', `The bot is missing ${names}.`))
                 }
-                const found = await g.leadsThread(team.teamSlug)
-                if (!found) continue
-                const isIn = (await g.memberIds(found.thread.id)).has(reach.memberId)
-                const shouldBe = !hasEnded(user) && isLeadOf(rows, team.id)
-                if (shouldBe && !isIn)
-                    changes.push(this.leadsMemberChange(true, reach.memberId, team, user.id))
-                if (!shouldBe && isIn)
-                    changes.push(this.leadsMemberChange(false, reach.memberId, team, user.id))
+                if (
+                    !(
+                        (app.flags ?? 0) &
+                        (ApplicationFlags.GatewayGuildMembers |
+                            ApplicationFlags.GatewayGuildMembersLimited)
+                    )
+                ) {
+                    problems.push(
+                        this.change(
+                            'bot_setup',
+                            'Server Members Intent',
+                            `Turn on the Server Members Intent at https://discord.com/developers/applications/${api.botId}/bot; finding members and listing leads-thread members need it.`,
+                        ),
+                    )
+                }
+                if (!bot || problems.length) return { state, s, problems }
+
+                // The rest only blocks operations that touch the names involved.
+                const conflict = (target: string, reason: string) =>
+                    s.scoped.push(this.change('setup_conflict', target, reason))
+
+                // Category/channel overwrites can take away what the bot has server-wide.
+                const slugs = new Set(state.teams.map((t) => t.teamSlug))
+                const category = s.category
+                for (const c of channels.filter(
+                    (c) =>
+                        (category && (c.id === category.id || c.parent_id === category.id)) ||
+                        slugs.has(c.name),
+                )) {
+                    const list = c.permission_overwrites ?? []
+                    const perms = [
+                        list.filter((o) => o.id === guild.id),
+                        list.filter(
+                            (o) =>
+                                o.type === OverwriteType.Role &&
+                                o.id !== guild.id &&
+                                bot.roles.includes(o.id),
+                        ),
+                        list.filter((o) => o.type === OverwriteType.Member && o.id === api.botId),
+                    ].reduce(
+                        (p: bigint, group: APIOverwrite[]) =>
+                            (p & ~group.reduce((d, o) => d | BigInt(o.deny), 0n)) |
+                            group.reduce((a, o) => a | BigInt(o.allow), 0n),
+                        base,
+                    )
+                    if (missing(perms)) {
+                        const names = permissionNames(missing(perms)).join(', ')
+                        s.scoped.push(
+                            setup(
+                                c.name,
+                                `The bot is missing ${names} in "${c.name}"; fix its permission overwrites.`,
+                            ),
+                        )
+                    }
+                }
+
+                // Names must pick out exactly one thing.
+                const owners = new Map<string, string>()
+                for (const [owner, names] of [
+                    ['the shared roles', ['@everyone', ...sharedRoleNames]] as const,
+                    ...state.teams.map((t) => [t.name, teamRoleNames(t.name)] as const),
+                ]) {
+                    for (const name of names) {
+                        const key = norm(name)
+                        if (name.length > 100)
+                            conflict(
+                                name,
+                                `Role name "${name}" is over Discord's 100 characters; shorten the team name.`,
+                            )
+                        if (owners.has(key))
+                            conflict(
+                                name,
+                                `Role "${name}" would belong to both ${owners.get(key)} and ${owner}; rename a team.`,
+                            )
+                        else if (
+                            guild.roles.filter((r) => !r.managed && norm(r.name) === key).length > 1
+                        ) {
+                            conflict(name, `Several roles are named "${name}"; rename the extras.`)
+                        }
+                        owners.set(key, owner)
+                    }
+                }
+                const titles = state.teams.map(optionTitle)
+                if (new Set(titles).size < titles.length) {
+                    conflict(
+                        PROMPT,
+                        'Two team names share their first 50 characters, which onboarding options are cut to; rename one.',
+                    )
+                }
+                for (const [type, name] of [
+                    [ChannelType.GuildCategory, CATEGORY] as const,
+                    ...state.teams.map((t) => [ChannelType.GuildText, t.teamSlug] as const),
+                ]) {
+                    if (
+                        channels.filter((c) => c.type === type && norm(c.name) === norm(name))
+                            .length > 1
+                    ) {
+                        conflict(name, `Several channels are named "${name}"; rename the extras.`)
+                    }
+                }
+                return { state, s, problems }
+            } catch (e) {
+                if (!(e instanceof ServiceError) || e.retryable) throw e
+                return {
+                    state,
+                    s: new Server(api, [], [], false, 0),
+                    problems: [
+                        setup(
+                            api.guildId,
+                            `The bot can't read the server (${e.message}); check DISCORD_TOKEN, DISCORD_APP_ID and DISCORD_GUILD_ID.`,
+                        ),
+                    ],
+                }
             }
-        }
-        return ok(changes)
+        })())
     }
 
-    /** Every team's entities, the shared roles, onboarding, and every D1 user's roles. */
-    async syncService(): Promise<ServiceResult> {
-        return this.audit(await Guild.load(this.api))
-    }
+    // ---------- Planning: reads only ----------
 
-    private async audit(g: Guild, touched: string[] = []): Promise<ServiceResult> {
-        const gate = await this.preflight(g, touched)
-        if (gate.length) return ok(gate)
-
-        const state = await this.state()
-        const rowsByUser = groupRows(state.assignments)
-
-        const changes = missingRoleChanges(g.book, [
-            MEMBER_ROLE,
-            EXEC_BOARD_ROLE,
-            ...execRoles,
-            ...rankRoleNames(),
-        ])
-        for (const team of state.teams)
-            changes.push(...(await entityChanges(g, team, { thread: true })))
-
-        const onboarding = await loadOnboarding(g)
-        if (onboardingProblem(onboarding)) changes.push(onboarding)
-        else changes.push(...onboardingChanges(g, onboarding, state.teams))
-
-        const slugs = new Set(state.teams.map((t) => t.teamSlug))
-        for (const channel of g.categoryChannels()) {
-            if (!slugs.has(channel.name)) {
-                changes.push(
-                    this.deleteChannelChange(
-                        channel,
-                        `Optional: #${channel.name} is in "${CATEGORY_NAME}" but matches no team. Delete it only if it's a leftover.`,
-                    ),
-                )
-            }
-        }
-
-        const resolved = new Map<string, string>()
-        for (const user of state.users) {
-            const reach = await this.reach(user)
-            if (!isProblem(reach)) resolved.set(user.id, reach.memberId)
-            changes.push(
-                ...(await this.userChanges(
-                    g,
-                    user,
-                    rowsByUser.get(user.id) ?? [],
-                    state.teams,
-                    reach,
-                )),
+    /** The server member a D1 user's Discord username names, or why there isn't one. */
+    private async resolve(s: Server, user: User): Promise<Member | NeededChange> {
+        return (
+            (await s.member(user.discordId)) ??
+            this.change(
+                'user_not_in_guild',
+                user.discordId || user.id,
+                `Discord user "${user.discordId}" isn't in the server (not joined yet, or the username in D1 is wrong).`,
+                { user },
             )
-        }
-        for (const team of state.teams) {
-            changes.push(
-                ...(await this.leadsThreadChanges(g, team, state.users, rowsByUser, resolved)),
-            )
-        }
-        return ok(changes)
-    }
-
-    private async userChanges(
-        g: Guild,
-        user: User,
-        rows: TeamUser[],
-        teams: Team[],
-        known?: Reach | NeededChange,
-    ): Promise<NeededChange[]> {
-        const reach = known ?? (await this.reach(user))
-        if (isProblem(reach)) return this.drift(reach, user)
-        return diffChanges(g.book, reach.held, fullWanted(user, rows, teams), { userId: user.id })
-    }
-
-    /** `memberId` is the Discord user id (the change's target), not the username. */
-    private leadsMemberChange(add: boolean, memberId: string, team: Team, userId?: string) {
-        return change(
-            add ? 'add_leads_member' : 'remove_leads_member',
-            memberId,
-            add
-                ? `Should be in #${team.teamSlug}'s private "${LEADS_THREAD}" thread`
-                : `Should not be in #${team.teamSlug}'s private "${LEADS_THREAD}" thread`,
-            { teamId: team.id, userId },
         )
     }
 
-    /** Who is in the team's leads thread vs who should be: its D1 leads, and nobody else but the bot. `resolved` maps D1 user ids to Discord user ids. */
-    private async leadsThreadChanges(
-        g: Guild,
-        team: Team,
-        users: User[],
-        rowsByUser: Map<string, TeamUser[]>,
-        resolved: Map<string, string>,
-    ): Promise<NeededChange[]> {
-        const found = await g.leadsThread(team.teamSlug)
-        if (!found) return []
-        const members = await g.memberIds(found.thread.id)
-
-        const changes: NeededChange[] = []
-        const shouldBeIn = new Set<string>([g.api.botId])
-        for (const user of users) {
-            const memberId = resolved.get(user.id)
-            if (!memberId || hasEnded(user) || !isLeadOf(rowsByUser.get(user.id) ?? [], team.id))
-                continue
-            shouldBeIn.add(memberId)
-            if (!members.has(memberId))
-                changes.push(this.leadsMemberChange(true, memberId, team, user.id))
+    /** Every D1 user who's in the server, by Discord user id. */
+    private async people(s: Server, state: MembershipState) {
+        const people = new Map<string, User>()
+        for (const user of state.users) {
+            const member = await s.member(user.discordId)
+            if (member) people.set(member.user.id, user)
         }
-        const userOf = new Map([...resolved].map(([userId, memberId]) => [memberId, userId]))
-        for (const id of members) {
-            if (!shouldBeIn.has(id))
-                changes.push(this.leadsMemberChange(false, id, team, userOf.get(id)))
+        return people
+    }
+
+    /** Makes `member` hold exactly the roles `wanted` says; missing roles come with their creation. */
+    private roleChanges(s: Server, user: User, member: Member | NeededChange, wanted: Wanted) {
+        if ('kind' in member) return wanted.some(([, yes]) => yes) ? [member] : []
+        const ctx = { user, member: member.user.id }
+        return wanted.flatMap(([name, yes]) => {
+            const role = s.role(name)
+            if (yes === (!!role && member.roles.includes(role.id))) return []
+            return [
+                ...s.problems(name),
+                ...(role ? [] : [this.change('create_role', name, `Role "${name}" doesn't exist`)]),
+                yes
+                    ? this.change('add_role', name, `Should have "${name}"`, ctx)
+                    : this.change('remove_role', name, `Should not have "${name}"`, ctx),
+            ]
+        })
+    }
+
+    /** The team's leads thread, nothing if there isn't one, or the conflict that makes it unusable. */
+    private async thread(
+        s: Server,
+        slug: string,
+    ): Promise<APIThreadChannel | undefined | NeededChange> {
+        const found = await s.leads(slug)
+        return found.length > 1 || found.some((t) => t.type !== ChannelType.PrivateThread)
+            ? this.change(
+                  'setup_conflict',
+                  slug,
+                  `#${slug} has several "${LEADS_THREAD}" threads or a public one; keep one private thread.`,
+              )
+            : found[0]
+    }
+
+    /** The team's roles, channel (in the category, with its permissions) and private leads thread. */
+    private async teamChanges(s: Server, team: Team, withThread: boolean) {
+        const slug = team.teamSlug
+        const ctx = { team }
+        const { category } = s
+        const channel = s.channel(slug)
+        const roles = teamRoleNames(team.name)
+        const changes = [
+            ...s.problems(slug, CATEGORY, ...roles),
+            ...roles
+                .filter((name) => !s.role(name))
+                .map((name) => this.change('create_role', name, `Role "${name}" doesn't exist`)),
+        ]
+        if (!category)
+            changes.push(
+                this.change('create_category', CATEGORY, `Category "${CATEGORY}" doesn't exist`),
+            )
+        if (!channel)
+            changes.push(this.change('create_channel', slug, `#${slug} doesn't exist`, ctx))
+        else if (!category || channel.parent_id !== category.id) {
+            changes.push(
+                this.change('sync_channel', slug, `#${slug} should be in "${CATEGORY}"`, ctx),
+            )
+        } else if (overwrites(channel) !== overwrites(category)) {
+            changes.push(
+                this.change(
+                    'sync_channel',
+                    slug,
+                    `#${slug}'s permissions should match "${CATEGORY}"`,
+                    ctx,
+                ),
+            )
+        }
+        if (!withThread) return changes
+        if (s.problems(slug).length) return changes
+        const thread = await this.thread(s, slug)
+        if (!thread)
+            changes.push(
+                this.change(
+                    'create_leads_thread',
+                    slug,
+                    `#${slug} has no private "${LEADS_THREAD}" thread`,
+                    ctx,
+                ),
+            )
+        else if ('kind' in thread) changes.push(thread)
+        else if (thread.thread_metadata?.invitable !== false) {
+            changes.push(
+                this.change(
+                    'secure_leads_thread',
+                    slug,
+                    `Members of #${slug}'s leads thread can invite others`,
+                    ctx,
+                ),
+            )
         }
         return changes
+    }
+
+    /**
+     * Leads-thread membership: exactly the team's leads in D1, plus the bot. With `only`, just that
+     * member's place in it; otherwise everyone's, so anyone else in the thread is removed.
+     */
+    private async leadsChanges(
+        s: Server,
+        state: MembershipState,
+        team: Team,
+        only?: { id: string; user: User; relevant: boolean },
+    ) {
+        const problems = s.problems(team.teamSlug)
+        if (problems.length) return only && !only.relevant ? [] : problems
+        const thread = await this.thread(s, team.teamSlug)
+        if (thread && 'kind' in thread) return only && !only.relevant ? [] : [thread]
+        const inThread = thread ? await s.threadMemberIds(thread.id) : new Set<string>()
+        const people = only ? new Map([[only.id, only.user]]) : await this.people(s, state)
+        const want = new Set(
+            [...people].filter(([, u]) => isLead(u, state.assignments, team)).map(([id]) => id),
+        )
+        const where = `#${team.teamSlug}'s private "${LEADS_THREAD}" thread`
+        return [
+            ...problems,
+            ...(only ? [only.id] : [...new Set([...want, ...inThread])]).flatMap((id) => {
+                const ctx = { team, user: people.get(id), member: id }
+                if (want.has(id) && !inThread.has(id))
+                    return [this.change('add_leads_member', id, `Should be in ${where}`, ctx)]
+                if (!want.has(id) && inThread.has(id) && id !== s.api.botId)
+                    return [
+                        this.change('remove_leads_member', id, `Should not be in ${where}`, ctx),
+                    ]
+                return []
+            }),
+        ]
+    }
+
+    /** The follow-projects question offers each of `teams` (only its channel); drops options `remove` picks. */
+    private async onboardingChanges(s: Server, teams: Team[], remove: (title: string) => boolean) {
+        if (!s.community) {
+            return teams.length
+                ? [
+                      this.change(
+                          'bot_setup',
+                          PROMPT,
+                          `Enable Community in Server Settings so the bot can manage onboarding. Install link: ${installUrl(s.api.botId)}`,
+                      ),
+                  ]
+                : []
+        }
+        const prompts = (await s.onboarding()).prompts.filter((p) => p.title === PROMPT)
+        if (prompts.length > 1)
+            return [
+                this.change(
+                    'setup_conflict',
+                    PROMPT,
+                    'Several onboarding questions have this title; keep one.',
+                ),
+            ]
+        const options = prompts[0]?.options ?? []
+        const changes = [
+            ...teams
+                .filter((team) => {
+                    const option = options.find((o) => o.title === optionTitle(team))
+                    return (
+                        !option ||
+                        option.role_ids.length > 0 ||
+                        option.channel_ids.join() !== (s.channel(team.teamSlug)?.id ?? '')
+                    )
+                })
+                .map((team) =>
+                    this.change(
+                        'set_onboarding_option',
+                        optionTitle(team),
+                        `"${PROMPT}" should offer ${team.name}`,
+                        { team },
+                    ),
+                ),
+            ...options
+                .filter((o) => remove(o.title))
+                .map((o) =>
+                    this.change(
+                        'remove_onboarding_option',
+                        o.title,
+                        `"${PROMPT}" offers "${o.title}", which has no team`,
+                    ),
+                ),
+        ]
+        return changes.length ? [...s.problems(PROMPT), ...changes] : []
+    }
+
+    /** All of one user's roles, and their place in every leads thread. */
+    private async userChanges(s: Server, state: MembershipState, user: User, member?: Member) {
+        const found = member ?? (await this.resolve(s, user))
+        const changes = this.roleChanges(
+            s,
+            user,
+            found,
+            fullWanted(user, state.assignments, state.teams),
+        )
+        if ('kind' in found) return changes
+        for (const team of state.teams) {
+            if (isLead(user, state.assignments, team))
+                changes.push(...(await this.teamChanges(s, team, true)))
+            changes.push(
+                ...(await this.leadsChanges(s, state, team, {
+                    id: found.user.id,
+                    user,
+                    relevant:
+                        isLead(user, state.assignments, team) ||
+                        teamRoleNames(team.name).some((name) =>
+                            found.roles.includes(s.role(name)?.id ?? ''),
+                        ),
+                })),
+            )
+        }
+        return changes
+    }
+
+    /** One user's roles for one team, the shared ranks it affects, and the team's leads thread. */
+    private async teamMemberChanges(s: Server, state: MembershipState, user: User, team: Team) {
+        const hasLeads = state.users.some((u) => isLead(u, state.assignments, team))
+        return [
+            ...(await this.teamChanges(s, team, hasLeads)),
+            ...this.roleChanges(s, user, await this.resolve(s, user), [
+                ...teamWanted(user, state.assignments, team),
+                ...rankWanted(user, state.assignments),
+            ]),
+            ...(await this.leadsChanges(s, state, team)),
+        ]
+    }
+
+    private async execChanges({ s, state }: Loaded, user: User) {
+        return this.roleChanges(s, user, await this.resolve(s, user), [
+            ...execWanted(user),
+            ...rankWanted(user, state.assignments),
+        ])
+    }
+
+    /** What stops `todo` being applied in full: roles above the bot, onboarding, Discord's limits. */
+    private async gate(s: Server, todo: NeededChange[]) {
+        const count = (...k: string[]) => todo.filter((c) => k.includes(c.kind)).length
+        const conflict = (target: string, reason: string) =>
+            this.change('setup_conflict', target, reason)
+        const problems = todo
+            .filter((c) => ['add_role', 'remove_role', 'delete_role'].includes(c.kind))
+            .flatMap((c) => {
+                const role = s.role(c.target)
+                return role && role.position >= s.top
+                    ? [
+                          this.change(
+                              'bot_setup',
+                              role.name,
+                              `Move the bot's role above "${role.name}" in Server Settings > Roles so it can manage it. Install link: ${installUrl(s.api.botId)}`,
+                          ),
+                      ]
+                    : []
+            })
+        const { category } = s
+        const inCategory = (id?: string | null) => !!category && id === category.id
+        const limits: Array<[over: boolean, limit: string]> = [
+            [s.roles.length + count('create_role') > 250, 'limit of 250 roles'],
+            [
+                s.channels.length + count('create_category', 'create_channel') > 500,
+                'limit of 500 channels',
+            ],
+            [
+                s.channels.filter((c) => inCategory(c.parent_id)).length +
+                    count('create_channel') +
+                    todo.filter(
+                        (c) =>
+                            c.kind === 'sync_channel' &&
+                            !inCategory(s.channel(c.target)?.parent_id),
+                    ).length >
+                    50,
+                `limit of 50 channels in "${CATEGORY}"`,
+            ],
+        ]
+        if (count('create_leads_thread')) {
+            limits.push([
+                (await s.activeThreads()).length + count('create_leads_thread') > 1000,
+                'limit of 1,000 active threads',
+            ])
+        }
+        if (s.community && count('set_onboarding_option', 'delete_channel')) {
+            const onboarding = await s.onboarding()
+            const prompt = onboarding.prompts.find((p) => p.title === PROMPT)
+            const titles = new Set(prompt?.options.map((o) => o.title))
+            for (const c of todo) {
+                if (c.kind === 'set_onboarding_option') titles.add(c.target)
+                if (c.kind === 'remove_onboarding_option') titles.delete(c.target)
+            }
+            if (count('set_onboarding_option')) {
+                limits.push(
+                    [titles.size > 50, 'limit of 50 options per onboarding question'],
+                    [
+                        !prompt && onboarding.prompts.length >= 15,
+                        'limit of 15 onboarding questions',
+                    ],
+                )
+            }
+            // A channel onboarding still points at can't be deleted.
+            for (const c of todo.filter((c) => c.kind === 'delete_channel')) {
+                const used =
+                    onboarding.default_channel_ids.includes(c.target) ||
+                    onboarding.prompts.some((p) =>
+                        p.options.some(
+                            (o) =>
+                                o.channel_ids.includes(c.target) &&
+                                !(p === prompt && !titles.has(o.title)),
+                        ),
+                    )
+                if (used)
+                    problems.push(
+                        conflict(
+                            c.target,
+                            'Onboarding still uses this channel; select its remove_onboarding_option or take it out of onboarding first.',
+                        ),
+                    )
+            }
+        }
+        return [
+            ...problems,
+            ...limits
+                .filter(([over]) => over)
+                .map(([, limit]) =>
+                    conflict(limit, `This would go over Discord's ${limit}; make room first.`),
+                ),
+        ]
+    }
+
+    // ---------- Applying: writes only, after planning found nothing blocking ----------
+
+    /** Applies `todo` in order; onboarding changes go together in one write. */
+    private async apply(s: Server, todo: NeededChange[], failed?: FailedChange[]) {
+        const steps: NeededChange[][] = []
+        for (const c of [...todo].sort((a, b) => ORDER.indexOf(a.kind) - ORDER.indexOf(b.kind))) {
+            const last = steps.at(-1)
+            if (last && isOnboarding(c) && isOnboarding(last[0])) last.push(c)
+            else steps.push([c])
+        }
+        for (const [index, step] of steps.entries()) {
+            try {
+                await (isOnboarding(step[0]) ? this.editOnboarding(s, step) : this.fix(s, step[0]))
+            } catch (e) {
+                if (!failed) throw e // an action stops at its first failure
+                const error = e instanceof Error ? e : new Error(String(e))
+                failed.push(...step.map((change) => ({ change, error })))
+                // Don't run dependants after a failed prerequisite (especially channel deletion
+                // after removing its onboarding option failed).
+                failed.push(
+                    ...steps
+                        .slice(index + 1)
+                        .flat()
+                        .map((change) => ({
+                            change,
+                            error: new Error(
+                                'Not attempted because an earlier Discord write failed; sync before retrying.',
+                            ),
+                        })),
+                )
+                return
+            }
+        }
+    }
+
+    /** One read-modify-write of onboarding for all of `changes`. */
+    private async editOnboarding(s: Server, changes: NeededChange[]) {
+        const { prompts, default_channel_ids, enabled, mode } = await s.onboarding()
+        // Discord replaces every question on a write, so send back the others as they are.
+        const body: RESTAPIGuildOnboardingPrompt[] = prompts.map(({ options, ...p }) => ({
+            ...p,
+            options: options.map(({ emoji, ...o }) => ({
+                ...o,
+                emoji_id: emoji?.id ?? undefined,
+                emoji_name: emoji?.name ?? undefined,
+                emoji_animated: emoji?.animated,
+            })),
+        }))
+        let ours = body.find((p) => p.title === PROMPT)
+        if (!ours) {
+            ours = {
+                id: String((BigInt(Date.now()) - 1420070400000n) << 22n), // new snowflake-shaped id
+                title: PROMPT,
+                type: GuildOnboardingPromptType.MultipleChoice,
+                single_select: false,
+                required: false,
+                in_onboarding: true,
+                options: [],
+            }
+            body.push(ours)
+        }
+        for (const c of changes) {
+            const option = ours.options.find((o) => o.title === c.target)
+            ours.options = ours.options.filter((o) => o.title !== c.target)
+            if (c.kind === 'set_onboarding_option') {
+                const team = need(
+                    (await this.load()).state.teams.find((t) => t.id === c.teamId),
+                    'The team',
+                )
+                const channel = need(s.channel(team.teamSlug), `#${team.teamSlug}`)
+                ours.options.push({
+                    ...option,
+                    title: c.target,
+                    channel_ids: [channel.id],
+                    role_ids: [],
+                })
+            }
+        }
+        s.setOnboarding(
+            await this.api.putOnboarding(
+                {
+                    prompts: body.filter((p) => p !== ours || p.options.length > 0),
+                    default_channel_ids,
+                    enabled,
+                    mode,
+                },
+                `Update "${PROMPT}"`,
+            ),
+        )
+    }
+
+    private async fix(s: Server, c: NeededChange) {
+        const { slug, member } = this.context.get(c) ?? {}
+        const team = (await this.load()).state.teams.find((t) => t.id === c.teamId)
+        const { api } = this
+        const thread = async () => {
+            const found = await this.thread(s, need(slug, 'The channel'))
+            if (!found || 'kind' in found)
+                throw new ServiceError(
+                    SERVICE,
+                    'MISSING_ENTITY',
+                    false,
+                    `The leads thread of #${slug} isn't usable`,
+                )
+            if (found.thread_metadata?.archived) {
+                await api.editChannel(found.id, { archived: false }, c.reason)
+                found.thread_metadata.archived = false
+            }
+            return found
+        }
+
+        switch (c.kind) {
+            case 'create_role':
+                if (!s.role(c.target)) s.roles.push(await api.createRole(c.target, c.reason))
+                return
+            case 'create_category':
+                if (!s.category) {
+                    s.channels.push(
+                        await api.createChannel(
+                            { name: CATEGORY, type: ChannelType.GuildCategory },
+                            c.reason,
+                        ),
+                    )
+                }
+                return
+            case 'create_channel':
+                // No overwrites of its own, so it follows the category's permissions.
+                if (!s.channel(c.target)) {
+                    s.channels.push(
+                        await api.createChannel(
+                            {
+                                name: c.target,
+                                type: ChannelType.GuildText,
+                                parent_id: need(s.category, CATEGORY).id,
+                                topic: `${need(team, 'The team').name}'s project channel`,
+                            },
+                            c.reason,
+                        ),
+                    )
+                }
+                return
+            case 'sync_channel': {
+                const channel = need(s.channel(c.target), `#${c.target}`)
+                const category = need(s.category, CATEGORY)
+                const permissions = category.permission_overwrites ?? []
+                await api.editChannel(
+                    channel.id,
+                    { parent_id: category.id, permission_overwrites: permissions },
+                    c.reason,
+                )
+                channel.parent_id = category.id
+                channel.permission_overwrites = permissions
+                return
+            }
+            case 'create_leads_thread':
+                if (!(await this.thread(s, need(slug, 'The channel')))) {
+                    const channel = need(s.channel(c.target), `#${c.target}`)
+                    ;(await s.activeThreads()).push(
+                        await api.createPrivateThread(channel.id, LEADS_THREAD, c.reason),
+                    )
+                }
+                return
+            case 'secure_leads_thread':
+                await api.editChannel((await thread()).id, { invitable: false }, c.reason)
+                return
+            case 'add_role':
+            case 'remove_role': {
+                const role = need(s.role(c.target), `Role "${c.target}"`)
+                const id = need(member, 'The member')
+                if (c.kind === 'remove_role') await api.removeRole(id, role.id, c.reason)
+                else if (!(await api.addRole(id, role.id, c.reason))) {
+                    throw new ServiceError(
+                        SERVICE,
+                        'USER_NOT_IN_GUILD',
+                        false,
+                        `${id} left the server`,
+                    )
+                }
+                return
+            }
+            case 'delete_role': {
+                const role = s.role(c.target)
+                if (role) {
+                    await api.deleteRole(role.id, c.reason)
+                    s.roles.splice(s.roles.indexOf(role), 1)
+                }
+                return
+            }
+            case 'add_leads_member':
+            case 'remove_leads_member':
+            case 'remove_orphan_leads_member': {
+                const { id } = await thread()
+                const userId =
+                    c.kind === 'remove_orphan_leads_member' ? c.target.split('/')[1] : c.target
+                const members = await s.threadMemberIds(id)
+                if (c.kind !== 'add_leads_member') {
+                    await api.removeThreadMember(id, userId)
+                    members.delete(userId)
+                } else if (await api.addThreadMember(id, userId)) members.add(userId)
+                else
+                    throw new ServiceError(
+                        SERVICE,
+                        'USER_NOT_IN_GUILD',
+                        false,
+                        `${c.target} left the server`,
+                    )
+                return
+            }
+            case 'delete_channel':
+                await api.deleteChannel(c.target, c.reason)
+                return
+            default:
+                throw new Error(`Unsupported change kind "${c.kind}"`)
+        }
+    }
+
+    /**
+     * Plans, then applies the kinds `by` applies only if nothing blocks them; the rest is reported.
+     * A revocation never waits for something to be created: only setup problems stop it.
+     */
+    private async act(
+        by: Applier,
+        plan: (loaded: Loaded) => Promise<NeededChange[]>,
+    ): Promise<ServiceResult> {
+        const loaded = await this.load()
+        if (loaded.problems.length) return { changes: loaded.problems, failed: true }
+        const planned = this.dedupe(await plan(loaded))
+        const changes =
+            by === 'removals'
+                ? planned.filter((c) => !(c.blocking && c.fixable)).map(joinLater)
+                : planned
+        const applies = (c: NeededChange) => !!infoOf(c.kind)?.by?.includes(by)
+        const todo = changes.filter(applies)
+        const blockers = [
+            ...changes.filter((c) => c.blocking && !applies(c)),
+            ...(await this.gate(loaded.s, todo)),
+        ]
+        if (blockers.length)
+            return { changes: this.dedupe([...blockers, ...changes]), failed: true }
+        await this.apply(loaded.s, todo)
+        return { changes: changes.filter((c) => !applies(c)), failed: false }
+    }
+
+    /** Plans and reports, changing nothing. */
+    private async report(
+        plan: (loaded: Loaded) => Promise<NeededChange[]>,
+    ): Promise<ServiceResult> {
+        const loaded = await this.load()
+        const changes = loaded.problems.length ? loaded.problems : await plan(loaded)
+        return { changes: this.dedupe(changes).map(joinLater), failed: false }
+    }
+
+    // ---------- Actions ----------
+
+    async onboardUser(user: User) {
+        return this.act('members', async ({ s }) => {
+            return this.roleChanges(s, user, await this.resolve(s, user), [[MEMBER_ROLE, true]])
+        })
+    }
+
+    async addUserToTeam(user: User, team: Team, vertical: Vertical, isNewLead: boolean) {
+        let newcomer: string | undefined
+        const result = await this.act('members', async (loaded) => {
+            const member = await this.resolve(loaded.s, user)
+            if (!('kind' in member) && !member.roles.includes(loaded.s.role(team.name)?.id ?? '')) {
+                newcomer = member.user.id
+            }
+            return this.teamMemberChanges(loaded.s, loaded.state, user, team)
+        })
+        const channel = newcomer && (await this.load()).s.channel(team.teamSlug)
+        if (!result.failed && newcomer && channel) {
+            // Cosmetic and after the fact: access is already in place, so this can't fail the action.
+            await this.api
+                .sendMessage(channel.id, {
+                    content: `<@${newcomer}>`,
+                    allowed_mentions: { users: [newcomer] },
+                    embeds: [
+                        {
+                            title: `Welcome to ${team.name}!`,
+                            description: `<@${newcomer}> just joined as a **${verticalLabel(vertical)} ${isNewLead ? 'Lead' : 'Fellow'}**. Say hi!`,
+                            color: 0xbf5700, // burnt orange
+                            timestamp: new Date().toISOString(),
+                        },
+                    ],
+                })
+                .catch((e) => console.warn(`Discord welcome in #${team.teamSlug} failed`, e))
+        }
+        return result
+    }
+
+    async removeUserFromTeam(user: User, team: Team) {
+        return this.act('removals', ({ s, state }) => this.teamMemberChanges(s, state, user, team))
+    }
+
+    async deactivateUser(user: User) {
+        return this.act('removals', ({ s, state }) => this.userChanges(s, state, user))
+    }
+
+    async updateUser(before: User, after: User) {
+        if (before.discordId === after.discordId) return { changes: [], failed: false }
+        return this.act('members', async ({ s, state }) => {
+            const [old, next] = [await this.resolve(s, before), await this.resolve(s, after)]
+            if ('kind' in next) return [next]
+            if (!('kind' in old) && old.user.id === next.user.id) return [] // same account, renamed
+            // The old account loses everything as if it had left; the new one gets everything.
+            return [
+                ...('kind' in old
+                    ? []
+                    : await this.userChanges(s, state, { ...before, status: 'inactive' }, old)),
+                ...(await this.userChanges(s, state, after, next)),
+            ]
+        })
+    }
+
+    // D1 already holds the new exec role, so the plan drops whatever only the old one gave.
+    async makeExec(user: User) {
+        return this.act('members', (loaded) => this.execChanges(loaded, user))
+    }
+
+    async removeExec(user: User) {
+        return this.act('removals', (loaded) => this.execChanges(loaded, user))
+    }
+
+    async createTeam(team: Team) {
+        return this.act('entities', async ({ s }) =>
+            [
+                ...(await this.teamChanges(s, team, true)),
+                ...(await this.onboardingChanges(s, [team], () => false)),
+            ].map((c) =>
+                // Never adopt a channel from elsewhere: moving it would also reset its permissions.
+                c.kind === 'sync_channel' && s.channel(c.target)?.parent_id !== s.category?.id
+                    ? this.change(
+                          'setup_conflict',
+                          c.target,
+                          `#${c.target} already exists outside "${CATEGORY}"; move it there or rename the team.`,
+                      )
+                    : c,
+            ),
+        )
+    }
+
+    async deleteTeam(team: Team) {
+        return this.act('removals', async ({ s, state }) => {
+            const roles = teamRoleNames(team.name)
+            const roleIds = new Set(roles.flatMap((name) => s.role(name)?.id ?? []))
+            // D1 has no assignments for the team left, so its holders' shared ranks are recomputed.
+            const ranks: NeededChange[] = []
+            for (const user of state.users) {
+                const member = await s.member(user.discordId)
+                if (member?.roles.some((id) => roleIds.has(id)))
+                    ranks.push(
+                        ...this.roleChanges(s, user, member, rankWanted(user, state.assignments)),
+                    )
+            }
+            const channel = s.channel(team.teamSlug)
+            return [
+                // Nobody leads the team any more, so everyone but the bot leaves the leads thread.
+                ...(await this.leadsChanges(s, state, team)),
+                ...ranks,
+                ...s.problems(...roles),
+                ...roles
+                    .filter((name) => s.role(name))
+                    .map((name) => this.change('delete_role', name, `${team.name} was deleted`)),
+                ...(await this.onboardingChanges(s, [], (title) => title === optionTitle(team))),
+                ...(channel && s.category && channel.parent_id === s.category.id
+                    ? [
+                          this.change(
+                              'delete_channel',
+                              channel.id,
+                              `Optional: delete #${channel.name} and its leads thread, since ${team.name} was deleted.`,
+                          ),
+                      ]
+                    : []),
+            ]
+        })
+    }
+
+    // ---------- Syncs: report only ----------
+
+    async syncTeam(team: Team) {
+        return this.report(async ({ s, state }) => {
+            const changes = [
+                ...(await this.teamChanges(s, team, true)),
+                ...(await this.onboardingChanges(s, [team], () => false)),
+                ...(await this.leadsChanges(s, state, team)),
+            ]
+            for (const user of state.users) {
+                const onTeam = teamWanted(user, state.assignments, team)
+                // Ranks only matter here for people on the team; syncUser covers everyone else.
+                const ranks = onTeam.some(([, yes]) => yes)
+                    ? rankWanted(user, state.assignments)
+                    : []
+                changes.push(
+                    ...this.roleChanges(s, user, await this.resolve(s, user), [
+                        ...onTeam,
+                        ...ranks,
+                    ]),
+                )
+            }
+            return changes
+        })
+    }
+
+    async syncUser(user: User) {
+        return this.report(({ s, state }) => this.userChanges(s, state, user))
+    }
+
+    async syncService() {
+        return this.report(async ({ s, state }) => {
+            const slugs = new Set(state.teams.map((t) => t.teamSlug))
+            const titles = new Set(state.teams.map(optionTitle))
+            const teamNames = new Set(state.teams.map((t) => norm(t.name)))
+            const currentRoles = new Set([
+                ...sharedRoleNames.map(norm),
+                ...state.teams.flatMap((t) => teamRoleNames(t.name).map(norm)),
+            ])
+            // Leftovers of deleted teams: "<Team> | <Vertical>" roles, and channels in the category.
+            const orphanTeams = new Set(
+                s.roles.flatMap((r) => {
+                    const name = teamOfRole(r.name)
+                    return name && !r.managed && !teamNames.has(norm(name)) ? [name] : []
+                }),
+            )
+            const changes = [
+                ...s.scoped,
+                ...sharedRoleNames
+                    .filter((name) => !s.role(name))
+                    .map((name) =>
+                        this.change('create_role', name, `Role "${name}" doesn't exist`),
+                    ),
+                ...(await this.onboardingChanges(s, state.teams, (title) => !titles.has(title))),
+                ...[...orphanTeams].flatMap((name) =>
+                    teamRoleNames(name)
+                        .filter((role) => s.role(role) && !currentRoles.has(norm(role)))
+                        .map((role) =>
+                            this.change(
+                                'delete_role',
+                                role,
+                                `Optional: "${role}" matches no team. Delete it only if it's a leftover.`,
+                            ),
+                        ),
+                ),
+                ...s.channels
+                    .filter(
+                        (c) =>
+                            c.type === ChannelType.GuildText &&
+                            !!s.category &&
+                            c.parent_id === s.category.id &&
+                            !slugs.has(c.name),
+                    )
+                    .map((c) =>
+                        this.change(
+                            'delete_channel',
+                            c.id,
+                            `Optional: #${c.name} is in "${CATEGORY}" but matches no team. Delete it (and its leads thread) only if it's a leftover.`,
+                        ),
+                    ),
+            ]
+            for (const channel of s.channels.filter(
+                (c) =>
+                    c.type === ChannelType.GuildText &&
+                    s.category &&
+                    c.parent_id === s.category.id &&
+                    !slugs.has(c.name),
+            )) {
+                if (s.problems(channel.name).length) continue
+                const thread = await this.thread(s, channel.name)
+                if (!thread) continue
+                if ('kind' in thread) {
+                    changes.push(thread)
+                    continue
+                }
+                for (const id of await s.threadMemberIds(thread.id)) {
+                    if (id !== s.api.botId)
+                        changes.push(
+                            this.change(
+                                'remove_orphan_leads_member',
+                                `${thread.id}/${id}`,
+                                `Should not be in orphan #${channel.name}'s leads thread`,
+                                { slug: channel.name },
+                            ),
+                        )
+                }
+            }
+            for (const team of state.teams)
+                changes.push(
+                    ...(await this.teamChanges(s, team, true)),
+                    ...(await this.leadsChanges(s, state, team)),
+                )
+            for (const user of state.users) {
+                changes.push(
+                    ...this.roleChanges(
+                        s,
+                        user,
+                        await this.resolve(s, user),
+                        fullWanted(user, state.assignments, state.teams),
+                    ),
+                )
+            }
+            return changes
+        })
     }
 
     // ---------- Fixing ----------
 
     /**
-     * Makes the changes this service reported that it can make, in a safe order (roles, channels,
-     * threads, memberships, onboarding, then deletions). Checks the bot's permissions first and
-     * throws, changing nothing, if anything is missing. Re-running is safe: everything here is idempotent.
+     * Applies changes a fresh sync still reports. Before writing anything it rejects stale or
+     * duplicate selections, and returns as blocking any setup problem touching the selection,
+     * Discord limit, or prerequisite the selection leaves out.
      */
     async autoFix(changes: NeededChange[]): Promise<FixServiceResult> {
-        const rejected: NeededChange[] = []
-        const queue: NeededChange[] = []
-        for (const c of changes) {
+        const ours = (c: NeededChange) => {
             const info = infoOf(c.kind)
-            if (c.service === SERVICE && info && !('manual' in info) && c.fixable) queue.push(c)
-            else rejected.push(c) // needs a person, or isn't ours / a kind we know
+            return c.service === SERVICE && c.fixable && !!info && !info.manual
         }
+        const rejected = changes.filter((c) => !ours(c))
+        const queue = changes.filter(ours)
         if (!queue.length) return { changes: [], failed: false, failedChanges: [], rejected }
 
-        queue.sort((a, b) => fixOrder.indexOf(a.kind as Kind) - fixOrder.indexOf(b.kind as Kind))
-        const g = await Guild.load(this.api)
+        const { s, state, problems } = await this.load()
+        if (problems.length)
+            return { changes: problems, failed: true, failedChanges: [], rejected: changes }
+        const audit = (await this.syncService()).changes
 
-        // Validate against current D1 and Discord before any writes, just like the GitHub service.
-        const audit = await this.audit(
-            g,
-            queue.filter((c) => c.kind.endsWith('_role')).map((c) => c.target),
-        )
-        const manual = audit.changes.filter((c) => c.blocking && !c.fixable)
-        if (manual.length)
-            return {
-                changes: manual,
-                failed: true,
-                failedChanges: [],
-                rejected: [...rejected, ...queue],
-            }
         const same = (a: NeededChange, b: NeededChange) =>
             a.kind === b.kind &&
             a.target === b.target &&
-            (['create_role', 'create_category'].includes(a.kind) ||
-                (a.userId === b.userId && a.teamId === b.teamId))
-        const selected: NeededChange[] = []
+            a.teamId === b.teamId &&
+            a.userId === b.userId
         const failedChanges: FailedChange[] = []
+        const selected: NeededChange[] = []
         for (const c of queue) {
-            const fresh = audit.changes.find((n) => n.fixable && same(c, n))
-            if (!fresh || selected.some((n) => same(n, fresh))) {
+            const fresh = audit.find((a) => a.fixable && same(a, c))
+            if (fresh && !selected.includes(fresh)) selected.push(fresh)
+            else
                 failedChanges.push({
                     change: c,
-                    error: new Error(`Stale or duplicate Discord change: ${c.kind} ${c.target}`),
+                    error: new Error(`Stale or duplicate change: ${c.kind} ${c.target}`),
                 })
-            } else selected.push(fresh)
         }
-        const gate: NeededChange[] = []
-        const teams = await this.teams()
-        const onboardingState = await loadOnboarding(g)
-        if (onboardingProblem(onboardingState)) gate.push(onboardingState)
-        else
-            gate.push(
-                ...(await setupChanges(g, teams, onboardingState, {
-                    roles: selected.filter((c) => c.kind === 'create_role').map((c) => c.target),
-                    channels: selected
-                        .filter((c) => ['create_team_channel', 'move_channel'].includes(c.kind))
-                        .flatMap((c) =>
-                            teams.filter((t) => t.id === c.teamId).map((t) => t.teamSlug),
-                        ),
-                    category: selected.some((c) =>
-                        ['create_category', 'create_team_channel', 'move_channel'].includes(c.kind),
-                    ),
-                    options: selected
-                        .filter((c) => c.kind === 'set_onboarding_option')
-                        .flatMap((c) => teams.filter((t) => t.id === c.teamId).map(optionTitle)),
-                    removeOptions: selected
-                        .filter((c) => c.kind === 'remove_onboarding_option')
-                        .map((c) => c.target),
-                    threads: selected
-                        .filter((c) => c.kind === 'create_leads_thread')
-                        .flatMap((c) =>
-                            teams.filter((t) => t.id === c.teamId).map((t) => t.teamSlug),
-                        ),
-                })),
-            )
-        // Dependencies may be created by this batch, but must not be discovered missing mid-write.
-        const will = (kind: Kind, target: string) =>
-            selected.some((c) => c.kind === kind && c.target === target)
-        for (const c of selected) {
-            const team = teams.find((t) => t.id === c.teamId)
-            if (
-                ['create_team_channel', 'move_channel'].includes(c.kind) &&
-                !g.category() &&
-                !will('create_category', CATEGORY_NAME)
-            ) {
-                gate.push(
-                    change(
-                        'create_category',
-                        CATEGORY_NAME,
-                        'Select the missing project category creation first',
-                    ),
-                )
-            }
-            if (c.kind === 'add_role' && !g.book.find(c.target) && !will('create_role', c.target)) {
-                gate.push(...missingRoleChanges(g.book, [c.target], c.teamId))
-            }
-            if (
-                team &&
-                ['create_leads_thread', 'add_leads_member', 'set_onboarding_option'].includes(
-                    c.kind,
-                ) &&
-                !g.channelOf(team.teamSlug) &&
-                !will('create_team_channel', team.teamSlug)
-            ) {
-                gate.push(
-                    change(
-                        'create_team_channel',
-                        team.teamSlug,
-                        'Select the missing channel creation first',
-                        { teamId: team.id },
-                    ),
-                )
-            }
-            if (
-                team &&
-                c.kind === 'add_leads_member' &&
-                !(await g.leadsThread(team.teamSlug)) &&
-                !will('create_leads_thread', team.teamSlug)
-            ) {
-                gate.push(
-                    change(
-                        'create_leads_thread',
-                        team.teamSlug,
-                        'Select the missing leads-thread creation first',
-                        { teamId: team.id },
-                    ),
-                )
-            }
-        }
-        if (gate.length) {
+
+        // Names the selection touches, which scoped setup problems are reported against.
+        const touched = new Set(
+            selected
+                .flatMap((c) => {
+                    const team = state.teams.find((t) => t.id === c.teamId)
+                    const slug = this.context.get(c)?.slug
+                    return [
+                        c.target,
+                        s.channels.find((ch) => ch.id === c.target)?.name ?? '',
+                        ...(slug ? [slug, CATEGORY] : []),
+                        ...(team ? teamRoleNames(team.name) : []),
+                        ...(isOnboarding(c) ? [PROMPT] : []),
+                    ]
+                })
+                .map(norm),
+        )
+        const blockers = this.dedupe([
+            ...audit.filter((a) => a.blocking && !a.fixable && touched.has(norm(a.target))),
+            ...selected.flatMap((c) =>
+                audit.filter(
+                    (a) =>
+                        infoOf(c.kind)?.needs?.includes(a.kind) &&
+                        !selected.includes(a) &&
+                        (a.kind === 'create_role'
+                            ? a.target === c.target
+                            : a.kind === 'create_category' || a.teamId === c.teamId),
+                ),
+            ),
+            ...(await this.gate(s, selected)),
+        ])
+        if (blockers.length)
             return {
-                changes: dedupe(gate),
+                changes: blockers,
                 failed: true,
                 failedChanges,
                 rejected: [...rejected, ...selected],
             }
-        }
 
-        const fail = (c: NeededChange, error: unknown) =>
-            failedChanges.push({
-                change: c,
-                error: error instanceof Error ? error : new Error(String(error)),
-            })
-
-        // Onboarding is one read-modify-write for all of its changes
-        const onboarding = selected.filter((c) => c.kind.endsWith('_onboarding_option'))
-        for (const c of selected.filter(
-            (c) => !onboarding.includes(c) && c.kind !== 'delete_channel',
-        )) {
-            try {
-                await this.fix(c, g)
-            } catch (e) {
-                fail(c, e)
-            }
-        }
-        if (onboarding.length) await this.fixOnboarding(g, onboarding, fail)
-        for (const c of selected.filter((c) => c.kind === 'delete_channel')) {
-            try {
-                await this.fix(c, g)
-            } catch (e) {
-                fail(c, e)
-            }
-        }
-
+        await this.apply(s, selected, failedChanges)
         return { changes: [], failed: failedChanges.length > 0, failedChanges, rejected }
-    }
-
-    private async fixOnboarding(
-        g: Guild,
-        changes: NeededChange[],
-        fail: (c: NeededChange, e: unknown) => void,
-    ) {
-        const add: Team[] = []
-        const valid: NeededChange[] = []
-        for (const c of changes.filter((c) => c.kind === 'set_onboarding_option')) {
-            try {
-                add.push(await this.db.getTeam(c.teamId ?? ''))
-                valid.push(c)
-            } catch (e) {
-                fail(c, e)
-            }
-        }
-        const remove = changes.filter((c) => c.kind === 'remove_onboarding_option')
-        try {
-            await applyOnboarding(
-                g,
-                add,
-                remove.map((c) => c.target),
-            )
-        } catch (e) {
-            for (const c of [...valid, ...remove]) fail(c, e)
-        }
-    }
-
-    private async teamOf(c: NeededChange): Promise<Team> {
-        if (!c.teamId) throw new Error(`Change ${c.kind} "${c.target}" has no teamId`)
-        return this.db.getTeam(c.teamId) // throws RecordNotFoundError if the team is gone
-    }
-
-    private async fix(c: NeededChange, g: Guild): Promise<void> {
-        switch (c.kind as Kind) {
-            case 'create_role':
-                if (!g.book.find(c.target)) await this.createRole(g, c.target)
-                return
-
-            case 'create_category':
-                await ensureCategory(g)
-                return
-
-            case 'create_team_channel': {
-                const team = await this.teamOf(c)
-                await ensureChannel(g, team)
-                return
-            }
-
-            case 'create_leads_thread':
-                await ensureThread(g, await this.teamOf(c))
-                return
-
-            case 'secure_leads_thread': {
-                const found = await g.leadsThread((await this.teamOf(c)).teamSlug)
-                if (found) {
-                    if (found.archived)
-                        await this.api.unarchiveThread(found.thread.id, 'Securing leads thread')
-                    await this.api.secureThread(found.thread.id)
-                }
-                return
-            }
-
-            case 'move_channel': {
-                const team = await this.teamOf(c)
-                const channel = g.channelOf(team.teamSlug)
-                if (!channel)
-                    throw new ServiceError(
-                        SERVICE,
-                        'CHANNEL_MISSING',
-                        false,
-                        `#${team.teamSlug} does not exist`,
-                    )
-                const category = await ensureCategory(g)
-                if (channel.parent_id !== category.id) {
-                    await this.api.moveChannel(
-                        channel.id,
-                        category.id,
-                        'Team channels live in the project category',
-                    )
-                    channel.parent_id = category.id
-                }
-                return
-            }
-
-            case 'add_role':
-            case 'remove_role': {
-                if (!c.userId) throw new Error(`Change for role "${c.target}" has no userId`)
-                const user = await this.db.getUser(c.userId) // throws RecordNotFoundError if they're gone
-                if (!user.discordId)
-                    throw new Error(`User ${c.userId} has no Discord username in D1`)
-                const role = g.book.find(c.target)
-                if (!role) throw roleMissing(c.target)
-
-                const member = await this.api.findMember(user.discordId)
-                if (!member) {
-                    if (c.kind === 'remove_role') return // not in the server, so they can't hold it
-                    throw notInGuildError(user.discordId)
-                }
-                if (c.kind === 'remove_role')
-                    await this.api.removeRole(member.user.id, role.id, c.reason)
-                else if (!(await this.api.addRole(member.user.id, role.id, c.reason)))
-                    throw notInGuildError(user.discordId)
-                return
-            }
-
-            case 'add_leads_member':
-            case 'remove_leads_member':
-                // target is the Discord id: the member may not be a D1 user at all
-                await setLeadsMember(
-                    g,
-                    await this.teamOf(c),
-                    c.target,
-                    c.kind === 'add_leads_member',
-                )
-                return
-
-            case 'delete_channel': {
-                // Stable channel ids prevent old approvals from targeting replacement channels.
-                const channel = g.categoryChannels().find((ch) => ch.id === c.target)
-                if (channel && (await this.teams()).some((t) => t.teamSlug === channel.name)) {
-                    throw new Error('Channel now belongs to a team; approval is stale')
-                }
-                if (channel) await this.api.deleteChannel(channel.id, 'Deleted on request')
-                return
-            }
-
-            default:
-                throw new Error(`Unsupported change kind "${c.kind}"`)
-        }
     }
 }

@@ -28,6 +28,7 @@ import {
 import type { Member } from './discord-api'
 import {
     MEMBER_ROLE,
+    compareRoles,
     execWanted,
     fullWanted,
     isLead,
@@ -129,7 +130,7 @@ class Server {
         readonly roles: APIRole[],
         readonly channels: APIGuildChannel[],
         readonly community: boolean,
-        readonly top: number, // position of the bot's highest role; it can only manage roles below
+        readonly top: APIRole | undefined, // the bot can only manage roles below its highest role
     ) {}
 
     problems(...names: string[]) {
@@ -256,7 +257,10 @@ export class DiscordService extends Service {
                     guild.roles,
                     channels,
                     guild.features.includes(GuildFeature.Community),
-                    Math.max(0, ...held.map((r) => r.position)),
+                    held.reduce<APIRole | undefined>(
+                        (top, role) => (!top || compareRoles(role, top) > 0 ? role : top),
+                        undefined,
+                    ),
                 )
 
                 const problems: NeededChange[] = []
@@ -370,7 +374,7 @@ export class DiscordService extends Service {
                 if (!(e instanceof ServiceError) || e.retryable) throw e
                 return {
                     state,
-                    s: new Server(api, [], [], false, 0),
+                    s: new Server(api, [], [], false, undefined),
                     problems: [
                         setup(
                             api.guildId,
@@ -644,7 +648,7 @@ export class DiscordService extends Service {
             .filter((c) => ['add_role', 'remove_role', 'delete_role'].includes(c.kind))
             .flatMap((c) => {
                 const role = s.role(c.target)
-                return role && role.position >= s.top
+                return role && (!s.top || compareRoles(role, s.top) >= 0)
                     ? [
                           this.change(
                               'bot_setup',

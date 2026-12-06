@@ -1,6 +1,7 @@
 import type { Team, TeamUser, User } from '../db/access'
 import { execRoles, verticalNames } from '../db/schema'
 import type { ExecRole, Vertical } from '../db/schema'
+import type { APIRole } from 'discord-api-types/v10'
 
 /** Roles a member should (true) or shouldn't (false) hold. Pure policy: no Discord I/O. */
 export type Wanted = Array<[role: string, shouldHave: boolean]>
@@ -9,6 +10,9 @@ export const MEMBER_ROLE = 'Members'
 const EXEC_BOARD_ROLE = 'Executive Board'
 
 export const norm = (name: string) => name.trim().toLowerCase()
+/** Discord breaks equal role positions by snowflake: the older (smaller id) role is higher. */
+export const compareRoles = (a: APIRole, b: APIRole) =>
+    a.position - b.position || Number(BigInt(b.id) - BigInt(a.id))
 export const verticalLabel = (vertical: Vertical) => vertical[0].toUpperCase() + vertical.slice(1)
 
 // "Leads"/"Fellows" across all verticals, or "<Vertical> Leads"/"<Vertical> Fellows"

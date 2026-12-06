@@ -28,10 +28,10 @@ import {
 import type { Member } from './discord-api'
 import {
     MEMBER_ROLE,
+    canAccessLeads,
     compareRoles,
     execWanted,
     fullWanted,
-    isLead,
     norm,
     rankWanted,
     sharedRoleNames,
@@ -68,7 +68,7 @@ const kinds = {
     secure_leads_thread: { blocking: true, by: ['entities'], needs: ['create_channel'] },
     add_role: { by: ['members'], needs: ['create_role'] },
     add_leads_member: {
-        by: ['members'],
+        by: ['members', 'entities'],
         needs: ['create_channel', 'create_leads_thread', 'secure_leads_thread'],
     },
     remove_role: { by: ['members', 'removals'] },
@@ -503,7 +503,7 @@ export class DiscordService extends Service {
     }
 
     /**
-     * Leads-thread membership: exactly the team's leads in D1, plus the bot. With `only`, just that
+     * Leads-thread membership: the team's leads and all execs in D1, plus the bot. With `only`, just that
      * member's place in it; otherwise everyone's, so anyone else in the thread is removed.
      */
     private async leadsChanges(
@@ -519,7 +519,13 @@ export class DiscordService extends Service {
         const inThread = thread ? await s.threadMemberIds(thread.id) : new Set<string>()
         const people = only ? new Map([[only.id, only.user]]) : await this.people(s, state)
         const want = new Set(
-            [...people].filter(([, u]) => isLead(u, state.assignments, team)).map(([id]) => id),
+            [...people]
+                .filter(
+                    ([, u]) =>
+                        state.teams.some((t) => t.id === team.id) &&
+                        canAccessLeads(u, state.assignments, team),
+                )
+                .map(([id]) => id),
         )
         const where = `#${team.teamSlug}'s private "${LEADS_THREAD}" thread`
         return [
@@ -591,25 +597,29 @@ export class DiscordService extends Service {
         return changes.length ? [...s.problems(PROMPT), ...changes] : []
     }
 
-    /** All of one user's roles, and their place in every leads thread. */
-    private async userChanges(s: Server, state: MembershipState, user: User, member?: Member) {
+    /** A user's roles (all by default), and their place in every leads thread. */
+    private async userChanges(
+        s: Server,
+        state: MembershipState,
+        user: User,
+        member?: Member,
+        wanted = fullWanted(user, state.assignments, state.teams),
+    ) {
         const found = member ?? (await this.resolve(s, user))
-        const changes = this.roleChanges(
-            s,
-            user,
-            found,
-            fullWanted(user, state.assignments, state.teams),
-        )
+        const changes = this.roleChanges(s, user, found, wanted)
         if ('kind' in found) return changes
         for (const team of state.teams) {
-            if (isLead(user, state.assignments, team))
+            if (canAccessLeads(user, state.assignments, team))
                 changes.push(...(await this.teamChanges(s, team, true)))
             changes.push(
                 ...(await this.leadsChanges(s, state, team, {
                     id: found.user.id,
                     user,
                     relevant:
-                        isLead(user, state.assignments, team) ||
+                        canAccessLeads(user, state.assignments, team) ||
+                        execWanted(user).some(([name]) =>
+                            found.roles.includes(s.role(name)?.id ?? ''),
+                        ) ||
                         teamRoleNames(team.name).some((name) =>
                             found.roles.includes(s.role(name)?.id ?? ''),
                         ),
@@ -621,7 +631,7 @@ export class DiscordService extends Service {
 
     /** One user's roles for one team, the shared ranks it affects, and the team's leads thread. */
     private async teamMemberChanges(s: Server, state: MembershipState, user: User, team: Team) {
-        const hasLeads = state.users.some((u) => isLead(u, state.assignments, team))
+        const hasLeads = state.users.some((u) => canAccessLeads(u, state.assignments, team))
         return [
             ...(await this.teamChanges(s, team, hasLeads)),
             ...this.roleChanges(s, user, await this.resolve(s, user), [
@@ -633,7 +643,7 @@ export class DiscordService extends Service {
     }
 
     private async execChanges({ s, state }: Loaded, user: User) {
-        return this.roleChanges(s, user, await this.resolve(s, user), [
+        return this.userChanges(s, state, user, undefined, [
             ...execWanted(user),
             ...rankWanted(user, state.assignments),
         ])
@@ -1055,9 +1065,10 @@ export class DiscordService extends Service {
     }
 
     async createTeam(team: Team) {
-        return this.act('entities', async ({ s }) =>
+        return this.act('entities', async ({ s, state }) =>
             [
                 ...(await this.teamChanges(s, team, true)),
+                ...(await this.leadsChanges(s, state, team)),
                 ...(await this.onboardingChanges(s, [team], () => false)),
             ].map((c) =>
                 // Never adopt a channel from elsewhere: moving it would also reset its permissions.

@@ -57,6 +57,10 @@ const live = (user: User, assignments: TeamUser[]) =>
 export const isLead = (user: User, assignments: TeamUser[], team: Team) =>
     live(user, assignments).some((a) => a.teamId === team.id && a.isLead)
 
+/** Active execs can join every team's leads thread; team leads can join their own. */
+export const canAccessLeads = (user: User, assignments: TeamUser[], team: Team) =>
+    isLead(user, assignments, team) || (!hasEnded(user) && !!user.execRole)
+
 export function teamWanted(user: User, assignments: TeamUser[], team: Team): Wanted {
     const rows = live(user, assignments).filter((a) => a.teamId === team.id)
     const [teamRole, ...verticalRoles] = teamRoleNames(team.name)

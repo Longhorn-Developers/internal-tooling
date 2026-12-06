@@ -330,10 +330,13 @@ A write failing partway can't be rolled back; sync again to see what's left.
   Leads roles. Moving between exec roles is planned from D1, so the old role's access is dropped.
 - Each team has a channel named by its `team_slug` in **Project Channels** with the category's
   permissions (`sync_channel` moves it there or resets drifted overwrites), and a private `Leads`
-  thread with invitations disabled whose members are exactly the team's leads and the bot. Team
+  thread with invitations disabled whose members are the team's leads, all active execs, and the bot. Team
   membership actions also remove anyone else from it. (Admins and anyone with
   Manage Threads can also see private threads.) A new team member gets a best-effort welcome embed,
   sent only by the action that first gives them the team role.
+- Execs are added to every team's leads thread when promoted, and to newly created teams' threads.
+  Removing exec drops that access except on teams they still lead; deactivation removes it entirely.
+  Syncs report missing or extra memberships for selected `autoFix` to repair.
 - `deleteTeam` empties the leads thread, deletes the team's roles, drops its onboarding option and
   recomputes former members' shared ranks (`Leads`, `<Vertical> Fellows`, ...).
 - The onboarding question "Which projects do you want to follow?" offers one option per team,

@@ -223,7 +223,11 @@ export class MembershipService extends WorkerEntrypoint {
         result.rejected.push(...changes.filter((change) => !known(change)))
 
         // Only fixable changes count toward the limit; the rest still go through so their service can reject them.
-        const mine = changes.filter(known)
+        // Sort before capping: otherwise a selected prerequisite can land in the deferred batch
+        // while its dependant blocks the entire attempted batch.
+        const mine = this.allServices.flatMap((s) =>
+            s.orderFixes(changes.filter((change) => change.service === s.name)),
+        )
         const fixable = mine.filter((change) => change.fixable)
         const attempt = new Set(fixable.slice(0, MAX_FIX_CHANGES))
         const deferred = fixable.slice(MAX_FIX_CHANGES)

@@ -119,4 +119,9 @@ export abstract class Service {
 
     /** Bounded fixes; failures and deferred work returned. */
     abstract autoFix(changes: NeededChange[]): Promise<FixServiceResult>
+
+    /** Put selected prerequisites before their dependants, before index.ts splits the batch. */
+    orderFixes(changes: NeededChange[]): NeededChange[] {
+        return changes
+    }
 }

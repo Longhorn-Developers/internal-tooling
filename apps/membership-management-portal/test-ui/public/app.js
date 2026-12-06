@@ -369,7 +369,7 @@ function outcomePanel() {
                 el(
                     'p',
                     { class: 'muted' },
-                    'Not attempted yet because of the 10-change cap or the request budget.',
+                    'Not attempted yet because of the 50-change cap or the request budget.',
                 ),
                 el('button', { onclick: () => run('autoFix', deferred) }, 'Resubmit deferred'),
             ),

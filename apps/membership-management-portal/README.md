@@ -134,6 +134,9 @@ A selection that an earlier fix in the same call happens to satisfy (an invitati
 team membership) is not a failure. Resubmit the changes `autoFix` returns (they
 were deferred); a request-budget guard can defer work before all 50 finish. Completed
 writes are not rolled back if a later write fails.
+GitHub and Discord selections are dependency-ordered before the 50-change cap is applied, so selected
+prerequisites run in earlier batches rather than blocking their dependants in the current batch.
+Unselected prerequisites and manual setup problems still block affected fixes before any writes.
 
 Failed API calls throw a `ServiceError` (fields `service`, `code`, `retryable`; GitHub's adds
 `status`) whose message starts with its code. Its fields survive Workers RPC, and `autoFix`

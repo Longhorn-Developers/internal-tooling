@@ -732,7 +732,7 @@ export class DiscordService extends Service {
     /** Applies `todo` in order; onboarding changes go together in one write. */
     private async apply(s: Server, todo: NeededChange[], failed?: FailedChange[]) {
         const steps: NeededChange[][] = []
-        for (const c of [...todo].sort((a, b) => ORDER.indexOf(a.kind) - ORDER.indexOf(b.kind))) {
+        for (const c of this.orderFixes(todo)) {
             const last = steps.at(-1)
             if (last && isOnboarding(c) && isOnboarding(last[0])) last.push(c)
             else steps.push([c])
@@ -1231,6 +1231,10 @@ export class DiscordService extends Service {
     }
 
     // ---------- Fixing ----------
+
+    override orderFixes(changes: NeededChange[]): NeededChange[] {
+        return [...changes].sort((a, b) => ORDER.indexOf(a.kind) - ORDER.indexOf(b.kind))
+    }
 
     /**
      * Applies changes a fresh sync still reports. Before writing anything it rejects stale or

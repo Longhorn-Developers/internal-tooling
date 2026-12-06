@@ -75,6 +75,14 @@ const sameChange = (a: NeededChange, b: NeededChange) =>
     a.teamId === b.teamId &&
     a.userId === b.userId
 
+/** Parent teams before subteams, then org access, repo grants, and membership/cleanup. */
+const fixPhase = ({ kind }: NeededChange) => {
+    if (kind === 'create_subteam') return 1
+    if (kind.startsWith('create_')) return 0
+    if (['invite_to_org', 'reinvite_as_member', 'make_org_owner'].includes(kind)) return 2
+    return kind.endsWith('_repo_role') ? 3 : 4
+}
+
 /** D1 defines access; syncs only report drift. GitHubOrg handles idempotent writes and its snapshot. */
 export class GitHubService extends Service {
     readonly name = 'github'
@@ -520,6 +528,10 @@ export class GitHubService extends Service {
     }
 
     // Reconciliation fixes
+    override orderFixes(changes: NeededChange[]): NeededChange[] {
+        return [...changes].sort((a, b) => fixPhase(a) - fixPhase(b))
+    }
+
     async autoFix(changes: NeededChange[]): Promise<FixServiceResult> {
         const failedChanges: FailedChange[] = []
         const deferred: NeededChange[] = []
@@ -549,11 +561,6 @@ export class GitHubService extends Service {
             return needed
         })
 
-        const phase = ({ kind }: NeededChange) => {
-            if (kind.startsWith('create_')) return 0
-            if (['invite_to_org', 'reinvite_as_member', 'make_org_owner'].includes(kind)) return 1
-            return kind.endsWith('_repo_role') ? 2 : 3
-        }
         const fail = (change: NeededChange, error: unknown) => {
             if (error instanceof GitHubBudgetExceeded || error instanceof GitHubRateLimitError)
                 deferred.push(change)
@@ -564,9 +571,9 @@ export class GitHubService extends Service {
                 })
         }
 
-        for (const n of [0, 1, 2, 3]) {
-            const inPhase = valid.filter((change) => phase(change) === n)
-            if (n === 2) {
+        for (const n of [0, 1, 2, 3, 4]) {
+            const inPhase = valid.filter((change) => fixPhase(change) === n)
+            if (n === 3) {
                 await this.fixRepoRoles(inPhase, deferred, fail)
                 continue
             }

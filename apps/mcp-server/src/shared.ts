@@ -214,10 +214,18 @@ export async function cached<T>(
                 const res = await cache.match(req);
                 if (res) {
                     // deadline travels with the value, so a hit doesn't restart the TTL
-                    const { exp, v } = (await res.json()) as { exp: number; v: T };
-                    if (exp > Date.now()) {
-                        remember(key, v, exp);
-                        return v;
+                    const body = await res.json();
+                    if (
+                        body &&
+                        typeof body === "object" &&
+                        "exp" in body &&
+                        typeof (body as { exp: unknown }).exp === "number"
+                    ) {
+                        const { exp, v } = body as { exp: number; v: T };
+                        if (exp > Date.now()) {
+                            remember(key, v, exp);
+                            return v;
+                        }
                     }
                 }
             } catch {
@@ -305,7 +313,7 @@ async function get(
             headers: { "User-Agent": UA, Accept: accept },
             cf: { cacheTtl: ttlSeconds, cacheEverything: true },
             signal,
-        } as RequestInit);
+        });
     } catch (e) {
         throw new UpstreamError(
             `Could not reach ${new URL(url).host}: ${e instanceof Error ? e.message : String(e)}`,

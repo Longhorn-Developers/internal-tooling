@@ -13,6 +13,8 @@ export const fixture = (name: string): string => readFileSync(join(DIR, name), "
  * share one URL, so they match on the body.
  */
 const ROUTES: [string, string][] = [
+    // Synthetic counts in the real Tableau CSV shape; not actual student grades.
+    ["Externaldashboard-Crosstab.csv", "course-grades.csv"],
     ["course_number=439", "coursedocs-cs439-fall2025.html"],
     ["instructor_last=Gheith", "coursedocs-gheith-fall2025.html"],
     ["coursedocs/courses/nlogon/", "coursedocs-no-search.html"],

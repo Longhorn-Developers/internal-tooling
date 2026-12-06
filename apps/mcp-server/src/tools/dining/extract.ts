@@ -302,7 +302,7 @@ export type OpenStatus = {
 export async function statusAt(mdy: string, minutes: number): Promise<OpenStatus[]> {
     const period = await hoursForDate(mdy);
     const [mm, dd, yyyy] = mdy.split("/").map(Number);
-    const idx = (new Date(Date.UTC(yyyy!, mm! - 1, dd!)).getUTCDay() + 6) % 7; // 0 = Monday
+    const idx = (new Date(Date.UTC(yyyy!, mm! - 1, dd)).getUTCDay() + 6) % 7; // 0 = Monday
     return period.locations.map((loc) => {
         const ranges = loc.week[idx];
         const hours = ranges?.map((r) => r.label).join(", ") ?? "Closed";
@@ -891,7 +891,7 @@ function getMenuFeed(): Promise<MenuFeed> {
         const starts = [...table.matchAll(/"(\d+)"\s*:\s*\{\s*"number"\s*:/g)];
         for (const [i, m] of starts.entries()) {
             // name and tags come before the ingredient string
-            const end = Math.min(starts[i + 1]?.index ?? table.length, m.index! + 6000);
+            const end = Math.min(starts[i + 1]?.index ?? table.length, m.index + 6000);
             const win = table.slice(m.index, end);
             const name = win.match(/"name"\s*:\s*"((?:[^"\\]|\\.)*)"/)?.[1];
             if (!name) continue;

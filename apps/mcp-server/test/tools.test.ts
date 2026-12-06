@@ -107,7 +107,7 @@ async function call(name: string, args: Record<string, unknown> = {}): Promise<T
             return {
                 isError: true,
                 content: [{ type: "text", text: checked.error?.message ?? "invalid arguments" }],
-            } as ToolResult;
+            };
         args = checked.data as Record<string, unknown>;
     }
     const result = await tool.handler(args, {});
@@ -1053,7 +1053,7 @@ describe("a key the tool does not implement is an error on every tool", () => {
         ["list_dining_locations", { type: "Coffee Shops" }],
         ["menu_item_nutrition", { itemNumber: "140915", portion: "1/12" }],
     ])("%s refuses %o", async (tool, args) => {
-        const res = await call(tool, args as Record<string, unknown>);
+        const res = await call(tool, args);
         expect(res.isError, `${tool} accepted ${JSON.stringify(args)}`).toBe(true);
     });
 

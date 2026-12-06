@@ -1878,7 +1878,7 @@ describe("one calendar failing", () => {
                 typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
             // Only the CS feed, so the note names it and not the others.
             if (url.includes("apps.cs.utexas.edu")) throw new Error("cs feed down");
-            return stubbed(input as never, init);
+            return stubbed(input, init);
         });
 
         const result = await call("find_events", { when: "this week", limit: 5 });
@@ -2056,7 +2056,7 @@ describe("departmental calendars in three formats", () => {
             const url =
                 typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
             if (url.includes("law.utexas.edu")) throw new Error("law feed down");
-            return stubbed(input as never, init);
+            return stubbed(input, init);
         });
         const { events, failed } = await getDepartmentCalendars(CAMPUS_NOW, 8);
         expect(failed).toEqual(["law.utexas.edu"]);

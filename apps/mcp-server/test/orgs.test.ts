@@ -641,7 +641,7 @@ describe("loose matches, and saying so", () => {
             if (url.includes("organization/bykey/trgs")) {
                 return new Response("not found", { status: 404 });
             }
-            return original(input as never, init);
+            return original(input, init);
         });
 
         const result = await toolCaller(registerOrgTools)<OrgsStructured>("find_orgs", {

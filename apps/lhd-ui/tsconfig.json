@@ -2,6 +2,7 @@
     "extends": "../../tsconfig.base.json",
     "compilerOptions": {
         "rootDir": ".",
+        "lib": ["es2025", "DOM", "DOM.Iterable"],
         "outDir": "./dist",
         "noEmit": true,
         "jsx": "react-jsx",
@@ -9,6 +10,6 @@
         "allowSyntheticDefaultImports": true,
         "resolveJsonModule": true
     },
-    "include": ["src/**/*", ".storybook/**/*"],
+    "include": ["src/**/*", ".storybook/**/*", "vite.config.ts"],
     "exclude": ["node_modules", "dist"]
 }

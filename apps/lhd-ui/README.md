@@ -1,109 +1,68 @@
-# LHD Component Library
+# LHD UI
 
-Shared React UI component library for Longhorn Developers. Components are built and reviewed in [Storybook](https://storybook.js.org/), then published for consumption as `@longhorn-developers/lhd-ui`.
+React components shared by Longhorn Developers projects. Supports React 18 and 19.
 
-## Requirements
+## Development
 
-- [pnpm](https://pnpm.io/) (this monorepo uses `pnpm@12`)
-- React 18 or 19 (peer dependency)
+Run `pnpm install` from the repository root. Then use these commands from
+`apps/lhd-ui`.
 
-## Getting started
-
-From the monorepo root:
-
-```bash
-pnpm install
-```
-
-Useful scripts (run from `apps/lhd-ui`, or via `pnpm --filter @longhorn-developers/lhd-ui <script>`):
-
-| Script | Description |
-|--------|-------------|
-| `pnpm storybook` | Start [Storybook](https://storybook.js.org/) locally on [http://localhost:6006](http://localhost:6006) |
-| `pnpm build` | Build the library (`dist/` — CJS, ESM, and types) |
-| `pnpm dev` | Watch-mode build with `vp pack` |
-| `pnpm build-storybook` | Produce a static Storybook site |
-
-### Storybook
-
-Storybook is the primary way to develop and review components. Stories live next to their components and are picked up by the glob in [`.storybook/main.ts`](./.storybook/main.ts):
-
-```text
-src/**/*.stories.@(js|jsx|mjs|ts|tsx)
-```
-
-Start it with:
-
-```bash
-cd apps/lhd-ui
+```sh
 pnpm storybook
+pnpm build
+pnpm build-storybook
+pnpm exec playwright install chromium
+pnpm test
 ```
 
-Then open [http://localhost:6006](http://localhost:6006). Use Storybook’s Controls and Docs panels (via `@storybook/addon-essentials`) to exercise variants before opening a PR.
+Storybook runs at http://localhost:6006. Its theme control switches between
+light and dark. `pnpm test` builds the package, checks its exports and CSS,
+and runs stories in Chromium. `pnpm test:storybook` runs just the stories.
+Install Chromium once before running browser tests.
 
-## Including the library
+From the root, run `pnpm lint` and `pnpm exec vp fmt --check` before opening a PR.
+Target the `lhd-ui` branch.
 
-`@longhorn-developers/lhd-ui` is a React component library. Your app must already provide React and React DOM (18 or 19).
+## Use in an app
 
-### In an external project
-
-Install the published package with your package manager:
-
-```bash
-pnpm add @longhorn-developers/lhd-ui
-# or: npm install @longhorn-developers/lhd-ui
-# or: yarn add @longhorn-developers/lhd-ui
-```
-
-Ensure React peers are installed (skip if your app already has them):
-
-```bash
-pnpm add react react-dom
-```
-
-### Importing components
-
-Import named exports from the package root:
+Install `@longhorn-developers/ui` and its React peers. Import the stylesheet once
+at your app entry point. Consumers do not need Tailwind.
 
 ```tsx
-import { Button } from '@longhorn-developers/lhd-ui';
+import { Button, SwitchButton, Text } from '@longhorn-developers/ui'
+import '@longhorn-developers/ui/styles.css'
 
-export function Example() {
-  return <Button>Click me</Button>;
+function Example() {
+    return (
+        <>
+            <Text as="h2" variant="h2">Notifications</Text>
+            <SwitchButton aria-label="Email notifications" defaultChecked={false} />
+            <Button color="ut-burnt-orange">Save</Button>
+        </>
+    )
 }
 ```
 
-The package ships dual CJS/ESM builds plus TypeScript types from `dist/`. Only public exports from [`src/index.ts`](./src/index.ts) are available to consumers — do not deep-import from internal paths.
+`Button` defaults to a neutral fill and accepts `filled`, `outline`, and
+`minimal` variants. Use `size` for `regular`, `small`, or `mini`. The `icon`
+prop accepts an SVG component. Give icon-only buttons an `aria-label`.
+Filled buttons choose a contrasting foreground. Choose outline and minimal
+colors that remain readable on your app's background.
 
-## Project layout
+`SwitchButton` uses `defaultChecked` when uncontrolled and starts on by default.
+Pass `isChecked` and update it in `onChange` to control the value from a parent.
+It forwards button attributes and a button ref. Label it with `aria-label`,
+`aria-labelledby`, or Headless UI's `Field` and `Label`.
 
-```text
-apps/lhd-ui/
-├── .storybook/          # Storybook config (main + preview)
-├── src/
-│   ├── components/      # One folder per component
-│   │   └── Button/
-│   │       ├── Button.tsx
-│   │       └── Button.stories.tsx
-│   └── index.ts         # Public barrel exports
-├── tsup.config.ts       # Library build
-└── package.json
-```
+`Text` defaults to a span. `variant` sets its appearance and `as` sets its HTML
+element. Its ref follows the chosen element.
 
-### Adding a component
+## Styles and contributions
 
-1. Create `src/components/<Name>/<Name>.tsx` for the implementation.
-2. Add `<Name>.stories.tsx` in the same folder so it appears in Storybook.
-3. Re-export the component from [`src/index.ts`](./src/index.ts).
-4. Verify in Storybook (`pnpm storybook`), then run `pnpm build` to confirm the library build succeeds.
+Set `data-theme="dark"` on the document or a container to use dark mode.
+Semantic colors live in `src/styles.css`. Brand colors, spacing, and typography
+live in `src/theme.css`. Use static Tailwind classes so the build can find them.
+All component styles ship in the single exported stylesheet.
 
-## Contributing
-
-Contribution is managed through pull requests. PRs that add or change UI must include the new/updated components and matching Storybook stories.
-
-1. **Fork** this repository.
-2. Implement your component(s) under `src/components/`, export them from `src/index.ts`, and cover them with stories.
-3. Validate locally with Storybook (`pnpm storybook`) and a library build (`pnpm build`).
-4. Open a **Pull Request targeting the `lhd-ui` branch** (not `main`). The PR should describe what was added or changed and link any related issue.
-
-PRs that only touch tooling/docs for this package should still target `lhd-ui` unless maintainers ask otherwise.
+Keep stories beside their components and export components and prop types from
+`src/index.ts`. Add interaction checks to stories when behavior changes.

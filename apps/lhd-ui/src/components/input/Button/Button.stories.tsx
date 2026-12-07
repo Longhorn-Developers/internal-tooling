@@ -1,172 +1,156 @@
 import type { Meta, StoryObj } from '@storybook/react-vite'
+import { expect, fn } from 'storybook/test'
+import type { SVGProps } from 'react'
 import { Button } from './Button'
 
-// More on how to set up stories at: https://storybook.js.org/docs/writing-stories#default-export
+const PlusIcon = (props: SVGProps<SVGSVGElement>) => (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" {...props}>
+        <path d="M12 5v14M5 12h14" strokeWidth="2" />
+    </svg>
+)
+
+const colors = [
+    'neutral',
+    'ut-white',
+    'ut-burnt-orange',
+    'ut-charcoal',
+    'ut-orange',
+    'ut-khaki',
+    'ut-steel',
+    'ut-blue',
+    'ut-teal',
+] as const
+const variants = ['filled', 'outline', 'minimal'] as const
+
 const meta = {
     title: 'Components/Input/Button',
     component: Button,
-    parameters: {
-        // Optional parameter to center the component in the Canvas. More info: https://storybook.js.org/docs/configure/story-layout
-        layout: 'centered',
-    },
-    // This component will have an automatically generated Autodocs entry: https://storybook.js.org/docs/writing-docs/autodocs
+    parameters: { layout: 'centered' },
     tags: ['autodocs'],
-    // More on argTypes: https://storybook.js.org/docs/api/argtypes
     args: {
         children: 'Button',
         color: 'ut-charcoal',
+        onClick: fn(),
     },
     argTypes: {
         children: { control: 'text' },
-        variant: {
-            control: 'select',
-            options: ['filled', 'outline', 'minimal'],
-        },
+        variant: { control: 'select', options: variants },
+        size: { control: 'select', options: ['regular', 'small', 'mini'] },
+        color: { control: 'select', options: colors },
+        icon: { control: false },
     },
 } satisfies Meta<typeof Button>
 
 export default meta
 type Story = StoryObj<typeof meta>
 
-// More on writing stories with args: https://storybook.js.org/docs/writing-stories/args
 export const Default: Story = {
-    args: {
-        variant: 'filled',
-        color: 'ut-charcoal',
+    play: async ({ canvas, userEvent, args }) => {
+        const button = canvas.getByRole('button', { name: 'Button' })
+        await userEvent.click(button)
+        await expect(args.onClick).toHaveBeenCalledTimes(1)
+        await userEvent.keyboard('{Enter}')
+        await expect(args.onClick).toHaveBeenCalledTimes(2)
     },
 }
 
-export const Neutral: Story = {
-    args: {
-        variant: 'minimal',
-        color: 'neutral',
-    },
-}
+export const Neutral: Story = { args: { variant: 'minimal', color: 'neutral' } }
 
 export const Small: Story = {
-    args: {
-        children: 'Button',
-    },
-    render: (props) => (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '15px' }}>
-            <div style={{ display: 'flex', gap: '15px' }}>
-                <Button {...props} variant="filled" color="ut-charcoal" size="small">
-                    Button
-                </Button>
-                <Button {...props} variant="outline" color="ut-charcoal" size="small">
-                    Button
-                </Button>
-                <Button {...props} variant="minimal" color="ut-charcoal" size="small">
-                    Button
-                </Button>
-            </div>
-            <hr />
-            <div style={{ display: 'flex', gap: '15px' }}>
-                <Button {...props} variant="filled" color="ut-charcoal" size="small" />
-                <Button {...props} variant="outline" color="ut-charcoal" size="small" />
-                <Button {...props} variant="minimal" color="ut-charcoal" size="small" />
-            </div>
+    args: { size: 'small' },
+    render: (args) => (
+        <div className="flex gap-spacing-5">
+            {variants.map((variant) => (
+                <Button {...args} key={variant} variant={variant} />
+            ))}
         </div>
     ),
 }
 
-export const Mini: Story = {
-    args: {
-        children: 'Button',
+export const Mini: Story = { ...Small, args: { size: 'mini' } }
+
+export const IconOnly: Story = {
+    args: { children: undefined, icon: PlusIcon, 'aria-label': 'Add item' },
+    play: async ({ canvas, userEvent, args }) => {
+        await userEvent.click(canvas.getByRole('button', { name: 'Add item' }))
+        await expect(args.onClick).toHaveBeenCalledTimes(1)
     },
-    render: (props) => (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '15px' }}>
-            <div style={{ display: 'flex', gap: '15px' }}>
-                <Button {...props} variant="filled" color="ut-charcoal" size="mini">
-                    Button
-                </Button>
-                <Button {...props} variant="outline" color="ut-charcoal" size="mini">
-                    Button
-                </Button>
-                <Button {...props} variant="minimal" color="ut-charcoal" size="mini">
-                    Button
-                </Button>
-            </div>
-            <hr />
-            <div style={{ display: 'flex', gap: '15px' }}>
-                <Button {...props} variant="filled" color="ut-charcoal" size="mini" />
-                <Button {...props} variant="outline" color="ut-charcoal" size="mini" />
-                <Button {...props} variant="minimal" color="ut-charcoal" size="mini" />
-            </div>
-        </div>
-    ),
 }
 
 export const Disabled: Story = {
-    args: {
-        variant: 'filled',
-        color: 'ut-charcoal',
-        disabled: true,
+    args: { disabled: true },
+    play: async ({ canvas, userEvent, args }) => {
+        const button = canvas.getByRole('button', { name: 'Button' })
+        await expect(button).toBeDisabled()
+        await userEvent.click(button)
+        await expect(args.onClick).not.toHaveBeenCalled()
     },
 }
 
 export const Grid: Story = {
-    render: (props) => (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '15px' }}>
-            <div style={{ display: 'flex', gap: '15px' }}>
-                <Button {...props} variant="filled" color="ut-charcoal" />
-                <Button {...props} variant="outline" color="ut-charcoal" />
-                <Button {...props} variant="minimal" color="ut-charcoal" />
+    render: (args) => (
+        <div className="flex flex-col gap-spacing-5">
+            <div className="flex gap-spacing-5">
+                {variants.map((variant) => (
+                    <Button {...args} key={variant} variant={variant} />
+                ))}
             </div>
-
-            <hr />
-
-            <div style={{ display: 'flex', gap: '15px' }}>
-                <Button {...props} variant="filled" color="ut-charcoal" disabled />
-                <Button {...props} variant="outline" color="ut-charcoal" disabled />
-                <Button {...props} variant="minimal" color="ut-charcoal" disabled />
+            <div className="flex gap-spacing-5">
+                {variants.map((variant) => (
+                    <Button {...args} key={variant} variant={variant} disabled />
+                ))}
             </div>
         </div>
     ),
 }
 
-export const PrettyColors: Story = {
-    args: {
-        children: 'Button',
-    },
-    render: (props) => {
-        const colorsNames = [
-            'neutral',
-            'ut-white',
-            'ut-burnt-orange',
-            'ut-charcoal',
-            'ut-orange',
-            'ut-khaki',
-            'ut-steel',
-            'ut-blue',
-            'ut-teal',
-        ] as const
+function luminance(color: string) {
+    const values =
+        color
+            .match(/[\d.]+/g)
+            ?.slice(0, 3)
+            .map(Number) ?? []
+    if (values.length !== 3) throw new Error(`Expected an RGB color, received ${color}`)
+    const channels = values.map((value) => {
+        const channel = value / 255
+        return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4
+    })
+    return channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722
+}
 
-        return (
-            <div
-                style={{
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: '15px',
-                }}
-            >
-                {colorsNames.map((color) => (
-                    <div style={{ display: 'flex', gap: '15px' }} key={color}>
-                        <Button {...props} variant="filled" color={color}>
-                            Button
-                        </Button>
-                        <Button {...props} variant="outline" color={color}>
-                            Button
-                        </Button>
-                        <Button {...props} variant="minimal" color={color}>
-                            Button
-                        </Button>
-                        <Button {...props} variant="filled" color={color} />
-                        <Button {...props} variant="outline" color={color} />
-                        <Button {...props} variant="minimal" color={color} />
-                    </div>
-                ))}
-            </div>
-        )
+export const PrettyColors: Story = {
+    render: (args) => (
+        <div className="flex flex-col gap-spacing-5">
+            {colors.map((color) => (
+                <div className="flex items-center gap-spacing-5" key={color}>
+                    <Button {...args} color={color} data-filled={color} />
+                    <Button {...args} variant="outline" color={color} />
+                    <Button {...args} variant="minimal" color={color} />
+                    <Button
+                        {...args}
+                        color={color}
+                        icon={PlusIcon}
+                        aria-label={`Add item (${color})`}
+                    >
+                        {null}
+                    </Button>
+                </div>
+            ))}
+        </div>
+    ),
+    play: async ({ canvasElement }) => {
+        const buttons = canvasElement.querySelectorAll('[data-filled]')
+        await expect(buttons).toHaveLength(colors.length)
+        for (const button of buttons) {
+            const styles = getComputedStyle(button)
+            const foreground = luminance(styles.color)
+            const background = luminance(styles.backgroundColor)
+            const contrast =
+                (Math.max(foreground, background) + 0.05) /
+                (Math.min(foreground, background) + 0.05)
+            await expect(contrast, button.getAttribute('data-filled') ?? '').toBeGreaterThanOrEqual(
+                4.5,
+            )
+        }
     },
 }

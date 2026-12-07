@@ -11,6 +11,50 @@
     --spacing-spacing-8: 2rem;
 }
 
+/* Typography */
+@theme {
+    --text-mini: 0.79rem;
+    --text-mini--font-weight: 500;
+    --text-mini--letter-spacing: 0;
+    --text-mini--line-height: normal;
+    --text-small: 0.88875rem;
+    --text-small--font-weight: 500;
+    --text-small--letter-spacing: 0;
+    --text-small--line-height: normal;
+    --text-p: 1rem;
+    --text-p--font-weight: 400;
+    --text-p--letter-spacing: 0.02em;
+    --text-p--line-height: normal;
+    --text-h4: 1.125rem;
+    --text-h4--font-weight: 500;
+    --text-h4--letter-spacing: 0;
+    --text-h4--line-height: normal;
+    --text-h3-sub: 0.6875rem;
+    --text-h3-sub--font-weight: 400;
+    --text-h3-sub--letter-spacing: 0;
+    --text-h3-sub--line-height: 0.75rem;
+    --text-h3: 1.26563rem;
+    --text-h3--font-weight: 600;
+    --text-h3--letter-spacing: 0;
+    --text-h3--line-height: normal;
+    --text-h2-sub: 1rem;
+    --text-h2-sub--font-weight: 500;
+    --text-h2-sub--letter-spacing: 0.03125em;
+    --text-h2-sub--line-height: normal;
+    --text-h2: 1.42375rem;
+    --text-h2--font-weight: 500;
+    --text-h2--letter-spacing: 0;
+    --text-h2--line-height: normal;
+    --text-h1-sub: 0.875rem;
+    --text-h1-sub--font-weight: 600;
+    --text-h1-sub--letter-spacing: 0;
+    --text-h1-sub--line-height: normal;
+    --text-h1: 1.60188rem;
+    --text-h1--font-weight: 700;
+    --text-h1--letter-spacing: 0;
+    --text-h1--line-height: normal;
+}
+
 /* ========= UT COLORS =========
  * These are taken straight from https://umac.utexas.edu/brand-center/colors/
  * All colors are prefixed with --color-ut-

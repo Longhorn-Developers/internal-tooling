@@ -1,71 +1,47 @@
-import styles from './Text.module.css'
 import clsx from 'clsx'
-import type React from 'react'
-import type { ElementType, ReactNode, Ref } from 'react'
+import { forwardRef, type ComponentPropsWithRef, type ElementType, type ReactNode } from 'react'
 
-// biome-ignore lint/suspicious/noExplicitAny: TODO:
-type ReactTag = keyof React.JSX.IntrinsicElements | React.JSXElementConstructor<any>
-type PropsOf<TTag extends ReactTag> = TTag extends React.ElementType
-    ? Omit<React.ComponentProps<TTag>, 'ref'>
-    : never
+const variants = {
+    mini: 'text-mini',
+    small: 'text-small',
+    p: 'text-p',
+    h4: 'text-h4',
+    'h3-sub': 'text-h3-sub',
+    h3: 'text-h3',
+    'h2-sub': 'text-h2-sub',
+    h2: 'text-h2',
+    'h1-sub': 'text-h1-sub',
+    h1: 'text-h1',
+} as const
 
-type PropsWeControl = 'as' | 'children'
-type CleanProps<TTag extends ReactTag, TOmitableProps extends PropertyKey = never> = Omit<
-    PropsOf<TTag>,
-    TOmitableProps | PropsWeControl
->
-type OurProps<TTag extends ReactTag> = {
+export type TextVariant = keyof typeof variants
+
+type OwnProps<TTag extends ElementType> = {
     as?: TTag
+    variant?: TextVariant
+    className?: string
     children?: ReactNode
-    ref?: Ref<HTMLElement>
 }
 
-type AsProps<TTag extends ReactTag, TOverrides = object> = CleanProps<TTag, keyof TOverrides> &
-    OurProps<TTag> &
-    TOverrides
+export type TextProps<TTag extends ElementType = 'span'> = OwnProps<TTag> &
+    Omit<ComponentPropsWithRef<TTag>, keyof OwnProps<TTag>>
 
-const variants = [
-    'mini',
-    'small',
-    'p',
-    'h4',
-    'h3-sub',
-    'h3',
-    'h2-sub',
-    'h2',
-    'h1-sub',
-    'h1',
-] as const
-
-type Variant = (typeof variants)[number]
-
-/**
- * Props for the Text component.
- */
-export type TextProps<TTag extends ElementType = 'span'> =
-    NonNullable<PropsOf<TTag>['className']> extends string
-        ? AsProps<
-              TTag,
-              {
-                  variant?: Variant
-              }
-          >
-        : never
-
-/**
- * A reusable Text component with props that build on top of the design system for the extension
- */
-function Text<TTag extends ElementType = 'span'>({
-    as,
-    className,
-    variant,
-    ref,
-    ...rest
-}: TextProps<TTag>): React.JSX.Element {
-    const Comp = as || 'span'
-    const mergedClassName = clsx(styles.text, styles[variant || 'p'], 'text-content', className)
-
-    return <Comp className={mergedClassName} {...rest} ref={ref} />
+type TextComponent = {
+    <TTag extends ElementType = 'span'>(props: TextProps<TTag>): ReactNode
+    displayName?: string
 }
+
+/** `variant` sets typography. Use `as` to choose the HTML element. */
+export const Text: TextComponent = forwardRef<HTMLElement, OwnProps<ElementType>>(
+    ({ as: Comp = 'span', variant = 'p', className, ...props }, ref) => (
+        <Comp
+            {...props}
+            ref={ref}
+            className={clsx('not-italic text-content', variants[variant], className)}
+        />
+    ),
+)
+
+Text.displayName = 'Text'
 
 export default Text

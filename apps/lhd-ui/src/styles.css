@@ -17,20 +17,24 @@
         transform 50ms ease-in;
 }
 
-:root {
+:root,
+[data-theme="light"] {
     --lhdui-color-switch-bg: #9da3ae;
+    --lhdui-color-switch-on: #579d42;
     --lhdui-color-surface-hover: #edeeee;
     --lhdui-color-content: #040506;
 }
 
 [data-theme="dark"] {
     --lhdui-color-switch-bg: #3b3e42;
+    --lhdui-color-switch-on: #579d42;
     --lhdui-color-surface-hover: #1a1a1b;
     --lhdui-color-content: #cdcdcd;
 }
 
-@theme {
+@theme inline {
     --color-switch: var(--lhdui-color-switch-bg);
+    --color-switch-on: var(--lhdui-color-switch-on);
     --color-surface-hover: var(--lhdui-color-surface-hover);
     --color-content: var(--lhdui-color-content);
 }

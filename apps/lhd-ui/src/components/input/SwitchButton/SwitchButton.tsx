@@ -1,48 +1,62 @@
-import { Switch } from '@headlessui/react'
-import type { JSX } from 'react'
-import { useState } from 'react'
+import { Switch, type SwitchProps } from '@headlessui/react'
+import clsx from 'clsx'
+import { forwardRef, type AriaAttributes, type ComponentPropsWithoutRef } from 'react'
 
-type ToggleSwitchProps = {
-    isChecked?: boolean
-    onChange?: (checked: boolean) => void
-}
+// Headless UI owns these attributes. Apply explicit references after its context values.
+const SwitchElement = forwardRef<
+    HTMLButtonElement,
+    ComponentPropsWithoutRef<'button'> & { labelledBy?: string; describedBy?: string }
+>(({ labelledBy, describedBy, ...props }, ref) => (
+    <button
+        {...props}
+        ref={ref}
+        aria-labelledby={labelledBy ?? props['aria-labelledby']}
+        aria-describedby={describedBy ?? props['aria-describedby']}
+    />
+))
 
-/**
- * A custom switch button component.
- *
- * @param isChecked - The initial checked state of the switch button.
- * @param onChange - The callback function to be called when the switch button is toggled.
- * @returns The rendered SwitchButton component.
- */
-const SwitchButton = ({ isChecked = true, onChange }: ToggleSwitchProps): JSX.Element => {
-    const [state, setState] = useState({ isChecked, enabled: isChecked })
+SwitchElement.displayName = 'SwitchElement'
 
-    if (state.isChecked !== isChecked) {
-        setState({ isChecked, enabled: isChecked })
+export type SwitchButtonProps = Omit<SwitchProps, 'as' | 'checked' | 'children' | 'className'> &
+    Pick<AriaAttributes, 'aria-labelledby' | 'aria-describedby'> & {
+        /** Pass with onChange to control the switch from its parent. */
+        isChecked?: boolean
+        className?: string
     }
 
-    const enabled = state.enabled
-
-    const handleChange = (checked: boolean) => {
-        setState({ isChecked, enabled: checked })
-        if (onChange) {
-            onChange(checked)
-        }
-    }
-
-    return (
+export const SwitchButton = forwardRef<HTMLButtonElement, SwitchButtonProps>(
+    (
+        {
+            isChecked,
+            defaultChecked = true,
+            className,
+            'aria-labelledby': labelledBy,
+            'aria-describedby': describedBy,
+            ...props
+        },
+        ref,
+    ) => (
         <Switch
-            checked={enabled}
-            onChange={handleChange}
-            className={`${enabled ? 'bg-[#579D42]' : 'bg-switch'}
-          relative inline-flex items-center h-8 w-13 rounded-full transition-colors ease-in-out duration-200 min-w-[52px] cursor-pointer`}
+            {...props}
+            as={SwitchElement}
+            labelledBy={labelledBy}
+            describedBy={describedBy}
+            ref={ref}
+            checked={isChecked}
+            defaultChecked={defaultChecked}
+            className={clsx(
+                'group focusable relative inline-flex h-8 w-13 min-w-13 items-center rounded-full bg-switch transition-colors duration-200 ease-in-out data-checked:bg-switch-on enabled:cursor-pointer disabled:cursor-not-allowed disabled:opacity-50',
+                className,
+            )}
         >
             <span
-                className={`${enabled ? 'translate-x-6' : 'translate-x-1'}
-            inline-block w-6 h-6 transform bg-white rounded-full transition-transform ease-in-out duration-200`}
+                aria-hidden="true"
+                className="inline-block h-6 w-6 translate-x-1 rounded-full bg-ut-white transition-transform duration-200 ease-in-out group-data-checked:translate-x-6"
             />
         </Switch>
-    )
-}
+    ),
+)
+
+SwitchButton.displayName = 'SwitchButton'
 
 export default SwitchButton

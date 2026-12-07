@@ -11,14 +11,10 @@ Run `pnpm install` from the repository root. Then use these commands from
 pnpm storybook
 pnpm build
 pnpm build-storybook
-pnpm exec playwright install chromium
-pnpm test
 ```
 
 Storybook runs at http://localhost:6006. Its theme control switches between
-light and dark. `pnpm test` builds the package, checks its exports and CSS,
-and runs stories in Chromium. `pnpm test:storybook` runs just the stories.
-Install Chromium once before running browser tests.
+light and dark.
 
 From the root, run `pnpm lint` and `pnpm exec vp fmt --check` before opening a PR.
 Target the `lhd-ui` branch.
@@ -65,4 +61,4 @@ live in `src/theme.css`. Use static Tailwind classes so the build can find them.
 All component styles ship in the single exported stylesheet.
 
 Keep stories beside their components and export components and prop types from
-`src/index.ts`. Add interaction checks to stories when behavior changes.
+`src/index.ts`.

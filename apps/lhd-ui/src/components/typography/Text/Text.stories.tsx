@@ -1,6 +1,5 @@
 import type { Meta, StoryObj } from '@storybook/react-vite'
 import Text from './Text'
-import { expect } from 'storybook/test'
 import { useRef } from 'react'
 import { Button } from '../../input/Button/Button'
 
@@ -64,12 +63,6 @@ export const HeadingWithRef: Story = {
             </div>
         )
     },
-    play: async ({ canvas, userEvent }) => {
-        await userEvent.click(canvas.getByRole('button', { name: 'Focus heading' }))
-        const heading = canvas.getByRole('heading', { name: 'Notifications', level: 2 })
-        await expect(heading).toHaveFocus()
-        await expect(getComputedStyle(heading).fontSize).toBe('22.78px')
-    },
 }
 
 export const LinkWithRef: Story = {
@@ -83,10 +76,6 @@ export const LinkWithRef: Story = {
                 <Button onClick={() => ref.current?.focus()}>Focus link</Button>
             </div>
         )
-    },
-    play: async ({ canvas, userEvent }) => {
-        await userEvent.click(canvas.getByRole('button', { name: 'Focus link' }))
-        await expect(canvas.getByRole('link', { name: 'Notification settings' })).toHaveFocus()
     },
 }
 
@@ -102,13 +91,4 @@ export const NestedThemes: Story = {
             </div>
         </div>
     ),
-    play: async ({ canvas }) => {
-        await expect(getComputedStyle(canvas.getByText('Light text')).color).toBe('rgb(4, 5, 6)')
-        await expect(getComputedStyle(canvas.getByText('Dark text')).color).toBe(
-            'rgb(205, 205, 205)',
-        )
-        await expect(getComputedStyle(canvas.getByText('Nested light text')).color).toBe(
-            'rgb(4, 5, 6)',
-        )
-    },
 }

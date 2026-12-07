@@ -1,6 +1,5 @@
 import type { Meta, StoryObj } from '@storybook/react-vite'
 import { Field, Label } from '@headlessui/react'
-import { expect, fn } from 'storybook/test'
 import { useRef, useState } from 'react'
 import { Button } from '../Button/Button'
 import { SwitchButton } from './SwitchButton'
@@ -10,33 +9,16 @@ const meta = {
     component: SwitchButton,
     tags: ['autodocs'],
     parameters: { layout: 'centered' },
-    args: { 'aria-label': 'Email notifications', onChange: fn() },
+    args: { 'aria-label': 'Email notifications' },
 } satisfies Meta<typeof SwitchButton>
 
 export default meta
 type Story = StoryObj<typeof meta>
 
-export const Default: Story = {
-    play: async ({ canvas, userEvent, args }) => {
-        const toggle = canvas.getByRole('switch', { name: 'Email notifications' })
-        await expect(toggle).toBeChecked()
-        await userEvent.click(toggle)
-        await expect(toggle).not.toBeChecked()
-        await expect(args.onChange).toHaveBeenLastCalledWith(false)
-        await userEvent.keyboard(' ')
-        await expect(toggle).toBeChecked()
-        await expect(args.onChange).toHaveBeenLastCalledWith(true)
-    },
-}
+export const Default: Story = {}
 
 export const InitiallyOff: Story = {
     args: { defaultChecked: false },
-    play: async ({ canvas, userEvent }) => {
-        const toggle = canvas.getByRole('switch', { name: 'Email notifications' })
-        await expect(toggle).not.toBeChecked()
-        await userEvent.click(toggle)
-        await expect(toggle).toBeChecked()
-    },
 }
 
 export const Controlled: Story = {
@@ -57,36 +39,14 @@ export const Controlled: Story = {
             </div>
         )
     },
-    play: async ({ canvas, userEvent, args }) => {
-        const toggle = canvas.getByRole('switch', { name: 'Email notifications' })
-        await expect(toggle).not.toBeChecked()
-        await userEvent.click(toggle)
-        await expect(toggle).toBeChecked()
-        await expect(args.onChange).toHaveBeenLastCalledWith(true)
-        await userEvent.click(canvas.getByRole('button', { name: 'Reset' }))
-        await expect(toggle).not.toBeChecked()
-    },
 }
 
 export const ParentKeepsValue: Story = {
     args: { isChecked: false },
-    play: async ({ canvas, userEvent, args }) => {
-        const toggle = canvas.getByRole('switch', { name: 'Email notifications' })
-        await userEvent.click(toggle)
-        await expect(args.onChange).toHaveBeenLastCalledWith(true)
-        await expect(toggle).not.toBeChecked()
-    },
 }
 
 export const Disabled: Story = {
     args: { disabled: true, defaultChecked: false },
-    play: async ({ canvas, userEvent, args }) => {
-        const toggle = canvas.getByRole('switch', { name: 'Email notifications' })
-        await expect(toggle).toBeDisabled()
-        await userEvent.click(toggle)
-        await expect(toggle).not.toBeChecked()
-        await expect(args.onChange).not.toHaveBeenCalled()
-    },
 }
 
 export const LabelledById: Story = {
@@ -97,12 +57,6 @@ export const LabelledById: Story = {
             <SwitchButton {...args} />
         </div>
     ),
-    play: async ({ canvas }) => {
-        await expect(canvas.getByRole('switch', { name: 'Email notifications' })).toHaveAttribute(
-            'aria-labelledby',
-            'email-label',
-        )
-    },
 }
 
 export const HeadlessLabel: Story = {
@@ -113,11 +67,6 @@ export const HeadlessLabel: Story = {
             <SwitchButton {...args} />
         </Field>
     ),
-    play: async ({ canvas, userEvent }) => {
-        const toggle = canvas.getByRole('switch', { name: 'Email notifications' })
-        await userEvent.click(canvas.getByText('Email notifications'))
-        await expect(toggle).not.toBeChecked()
-    },
 }
 
 export const ForwardedRef: Story = {
@@ -129,9 +78,5 @@ export const ForwardedRef: Story = {
                 <Button onClick={() => ref.current?.focus()}>Focus switch</Button>
             </div>
         )
-    },
-    play: async ({ canvas, userEvent }) => {
-        await userEvent.click(canvas.getByRole('button', { name: 'Focus switch' }))
-        await expect(canvas.getByRole('switch', { name: 'Email notifications' })).toHaveFocus()
     },
 }

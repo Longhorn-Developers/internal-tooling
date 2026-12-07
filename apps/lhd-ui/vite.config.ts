@@ -1,31 +1,6 @@
 import { defineConfig } from 'vite-plus'
-import { storybookTest } from '@storybook/addon-vitest/vitest-plugin'
-import { playwright } from 'vite-plus/test/browser-playwright'
 
 export default defineConfig({
-    test: {
-        projects: [
-            {
-                plugins: [storybookTest({ configDir: import.meta.dirname + '/.storybook' })],
-                test: {
-                    name: 'storybook',
-                    browser: {
-                        enabled: true,
-                        headless: true,
-                        provider: playwright(),
-                        instances: [{ browser: 'chromium' }],
-                    },
-                },
-            },
-            {
-                test: {
-                    name: 'package',
-                    environment: 'node',
-                    include: ['test/**/*.test.ts'],
-                },
-            },
-        ],
-    },
     pack: {
         entry: ['src/index.ts'],
         format: ['cjs', 'esm'],

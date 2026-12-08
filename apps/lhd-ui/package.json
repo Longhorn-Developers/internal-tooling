@@ -6,13 +6,19 @@
     "bugs": {
         "url": "https://github.com/Longhorn-Developers/internal-tooling/issues"
     },
+    "license": "MIT",
+    "author": "",
     "repository": {
         "type": "git",
         "url": "git+https://github.com/Longhorn-Developers/internal-tooling.git"
     },
-    "license": "MIT",
-    "author": "",
+    "files": [
+        "dist"
+    ],
     "type": "module",
+    "main": "./dist/index.cjs",
+    "module": "./dist/index.js",
+    "types": "./dist/index.d.ts",
     "exports": {
         ".": {
             "import": {
@@ -26,11 +32,6 @@
         },
         "./styles.css": "./dist/styles.css"
     },
-    "main": "./dist/index.cjs",
-    "types": "./dist/index.d.ts",
-    "files": [
-        "dist"
-    ],
     "scripts": {
         "build:pack": "vp pack",
         "build:tailwind": "tailwindcss -i src/styles.css -o dist/styles.css --minify",
@@ -69,6 +70,5 @@
     "peerDependencies": {
         "react": "^18.0.0 || ^19.0.0",
         "react-dom": "^18.0.0 || ^19.0.0"
-    },
-    "module": "./dist/index.js"
+    }
 }

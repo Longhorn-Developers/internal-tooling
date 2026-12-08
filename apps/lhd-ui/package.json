@@ -1,6 +1,6 @@
 {
     "name": "@longhorn_developers/ui",
-    "version": "0.0.1",
+    "version": "0.0.2",
     "description": "Component library for all of LHD projects",
     "homepage": "https://github.com/Longhorn-Developers/internal-tooling#readme",
     "bugs": {

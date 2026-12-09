@@ -3,6 +3,7 @@ import { MAX_SLUG_LENGTH, Vertical } from './db/schema'
 import { DiscordService } from './discord/discord-service'
 import { GitHubService } from './github/github-service'
 import { handleGitHubWebhook } from './github/github-webhook'
+import { NotionService } from './notion/notion-service'
 import type {
     ExecRole,
     FailedServices,
@@ -47,6 +48,8 @@ export class MembershipService extends WorkerEntrypoint {
     private readonly allServices: Service[] = [
         new GitHubService(this.env, this.db),
         new DiscordService(this.env, this.db),
+        // Skipped until the Notion vars and secret are set, so it doesn't fail every RPC.
+        ...(this.env.NOTION_TOKEN_V2 ? [new NotionService(this.env, this.db)] : []),
     ]
 
     private async run(

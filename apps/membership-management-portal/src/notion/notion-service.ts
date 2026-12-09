@@ -64,6 +64,10 @@ const sameChange = (a: NeededChange, b: NeededChange) =>
  * name. Every active member of a team (any vertical) is on its teamspace, leads as teamspace
  * owners; active execs are on the exec teamspace. Accounts D1 doesn't know are only reported:
  * removing someone from the workspace can lose their private pages.
+ *
+ * With NOTION_ADD_ONLY set, nothing is ever taken away: no removals, no demotions and no
+ * archiving, in actions or in what syncs report. Use it to adopt a workspace whose members
+ * D1 doesn't fully describe yet.
  */
 export class NotionService extends Service {
     readonly name = 'notion'
@@ -83,11 +87,12 @@ export class NotionService extends Service {
 
         // D1 already has the new assignment; the role covers every vertical on the team.
         const role = (await this.roster(team.id)).get(user.id) ?? 'member'
-        await this.ws.setTeamspaceMember(teamspace.id, await this.ws.userIdFor(user.email), role)
+        await this.setMember(teamspace, await this.ws.userIdFor(user.email), role)
         return this.done([])
     }
 
     async removeUserFromTeam(user: User, team: Team): Promise<ServiceResult> {
+        if (this.addOnly) return this.done([])
         const notionId = await this.ws.findUserId(user.email)
         if (!notionId || notionId === this.actor) return this.done([])
         if (!(await this.keepsAccess(user))) {
@@ -107,6 +112,7 @@ export class NotionService extends Service {
     }
 
     async deactivateUser(user: User): Promise<ServiceResult> {
+        if (this.addOnly) return this.done([])
         const notionId = await this.ws.findUserId(user.email)
         if (notionId && notionId !== this.actor) await this.ws.removeFromWorkspace(notionId)
         return this.done([])
@@ -115,7 +121,7 @@ export class NotionService extends Service {
     async updateUser(before: User, after: User): Promise<ServiceResult> {
         if (lc(before.email) === lc(after.email)) return this.done([])
 
-        const oldId = await this.ws.findUserId(before.email)
+        const oldId = this.addOnly ? null : await this.ws.findUserId(before.email)
         if (oldId && oldId !== this.actor) await this.ws.removeFromWorkspace(oldId)
         return this.setupUser(after)
     }
@@ -124,15 +130,12 @@ export class NotionService extends Service {
         const { teamspace, needed } = await this.checkTeamspace(this.execName, {}, 'exec')
         if (!teamspace) return { changes: needed, failed: true }
 
-        await this.ws.setTeamspaceMember(
-            teamspace.id,
-            await this.ws.userIdFor(user.email),
-            'member',
-        )
+        await this.setMember(teamspace, await this.ws.userIdFor(user.email), 'member')
         return this.done([])
     }
 
     async removeExec(user: User, _execRole: ExecRole): Promise<ServiceResult> {
+        if (this.addOnly) return this.done([])
         const notionId = await this.ws.findUserId(user.email)
         if (!notionId || notionId === this.actor) return this.done([])
         if (!(await this.keepsAccess(user))) {
@@ -153,6 +156,7 @@ export class NotionService extends Service {
 
     /** Archives the teamspace; Notion has no permanent delete. Members stay in the workspace. */
     async deleteTeam(team: Team): Promise<ServiceResult> {
+        if (this.addOnly) return this.done([])
         const active = (await this.ws.teamspacesNamed(team.name)).filter((t) => !t.archived)
         if (active.length > 1) {
             return {
@@ -284,7 +288,7 @@ export class NotionService extends Service {
                         `${label} is in the Notion workspace but not in the database`,
                     ),
                 )
-            } else if (!(await this.keepsAccess(user))) {
+            } else if (!this.addOnly && !(await this.keepsAccess(user))) {
                 needed.push(
                     this.change(
                         'remove_from_workspace',
@@ -335,7 +339,7 @@ export class NotionService extends Service {
             const notionId = await this.ws.findUserId(user.email)
             if (notionId) wanted.add(notionId)
             const current = notionId ? members.get(notionId) : undefined
-            if (current === role) continue
+            if (current === role || (this.addOnly && current === 'owner')) continue
             needed.push(
                 this.change(
                     current ? kind.role : kind.add,
@@ -351,7 +355,7 @@ export class NotionService extends Service {
         const emails = new Map(
             (await this.ws.workspaceMembers()).map((member) => [member.userId, member.emails[0]]),
         )
-        for (const notionId of members.keys()) {
+        for (const notionId of this.addOnly ? [] : members.keys()) {
             if (notionId === this.actor || wanted.has(notionId)) continue
             const email = emails.get(notionId)
             const user = email ? byEmail.get(lc(email)) : undefined
@@ -535,6 +539,20 @@ export class NotionService extends Service {
 
     private get execName() {
         return this.env.NOTION_EXEC_TEAMSPACE || 'Exec'
+    }
+
+    private get addOnly() {
+        return /^(1|true|yes)$/i.test(this.env.NOTION_ADD_ONLY ?? '')
+    }
+
+    /** Sets a teamspace role; in add-only mode an existing owner is never demoted. */
+    private async setMember(teamspace: Teamspace, notionId: string, role: TeamspaceRole) {
+        if (
+            this.addOnly &&
+            (await this.ws.teamspaceMembers(teamspace.id)).get(notionId) === 'owner'
+        )
+            return
+        await this.ws.setTeamspaceMember(teamspace.id, notionId, role)
     }
 
     private done(changes: NeededChange[]): ServiceResult {

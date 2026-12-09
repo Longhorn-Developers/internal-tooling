@@ -107,7 +107,7 @@ export class NotionService extends Service {
     }
 
     /** Notion access comes with a team or exec role, so a new user gets nothing yet. */
-    async onboardUser(): Promise<ServiceResult> {
+    async onboardUser(_user: User): Promise<ServiceResult> {
         return this.done([])
     }
 
@@ -126,7 +126,12 @@ export class NotionService extends Service {
         return this.setupUser(after)
     }
 
-    async makeExec(user: User, _execRole: ExecRole): Promise<ServiceResult> {
+    /** Every exec role gets the same Notion access, so the previous role doesn't matter. */
+    async makeExec(
+        user: User,
+        _execRole: ExecRole,
+        _previousRole?: ExecRole,
+    ): Promise<ServiceResult> {
         const { teamspace, needed } = await this.checkTeamspace(this.execName, {}, 'exec')
         if (!teamspace) return { changes: needed, failed: true }
 
@@ -191,6 +196,12 @@ export class NotionService extends Service {
         return this.done(await this.audit())
     }
 
+    /** Teamspaces before memberships, so index.ts's limit never defers a teamspace behind its members. */
+    override orderFixes(changes: NeededChange[]): NeededChange[] {
+        const first = ({ kind }: NeededChange) => (/^(create|restore)_/.test(kind) ? 0 : 1)
+        return [...changes].sort((a, b) => first(a) - first(b))
+    }
+
     async autoFix(changes: NeededChange[]): Promise<FixServiceResult> {
         const failedChanges: FailedChange[] = []
         const deferred: NeededChange[] = []
@@ -219,8 +230,7 @@ export class NotionService extends Service {
         })
 
         // Teamspaces first, since memberships need them.
-        const first = ({ kind }: NeededChange) => (/^(create|restore)_/.test(kind) ? 0 : 1)
-        const ordered = [...valid].sort((a, b) => first(a) - first(b))
+        const ordered = this.orderFixes(valid)
         deferred.push(...ordered.slice(FIX_LIMIT))
         for (const change of ordered.slice(0, FIX_LIMIT)) {
             await this.fix(change).catch((error) =>
@@ -494,11 +504,15 @@ export class NotionService extends Service {
             failed ||= result.failed
             changes.push(...result.changes)
         }
-        const teamIds = new Set(
-            assignments.filter((a) => a.userId === user.id).map((a) => a.teamId),
+        // One call per team: addUserToTeam reads every vertical's role from D1 itself.
+        const assigned = new Map(
+            assignments.filter((a) => a.userId === user.id).map((a) => [a.teamId, a]),
         )
-        for (const team of teams.filter((t) => teamIds.has(t.id))) {
-            add(await this.addUserToTeam(user, team, 'tech', false))
+        for (const team of teams) {
+            const assignment = assigned.get(team.id)
+            if (assignment) {
+                add(await this.addUserToTeam(user, team, assignment.vertical, assignment.isLead))
+            }
         }
         if (user.execRole) add(await this.makeExec(user, user.execRole))
         return { changes, failed }

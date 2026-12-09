@@ -15,8 +15,6 @@ npm run cf-typegen
 
 # Membership Management Portal
 
-Run the offline reconciliation and in-memory SQLite tests with `pnpm test` (Node 24+).
-
 ## Purpose
 
 LHD frequently has new members joining in that need access to software and old members graduating that should be removed from said software. This portal attempts to ease this process of editing permissions for, adding, or removing members of LHD.
@@ -28,14 +26,20 @@ Currently, we plan to manage accounts for Linear, Figma, Discord, Notion, and Gi
 ## Database
 
 The D1 database has three tables: `users`, `teams`, and `team_users`. Users can
-belong to multiple teams, with one or more verticals (`product`, `tech`,
+belong to multiple teams, with one or more verticals (`product`, `technical`,
 `design`) per team. Each assignment has an `isLead` flag, so a vertical can have
 co-leads, but a user is either a lead or not within one team and vertical. Users
 have a `status` (`applicant`, `active`, `inactive`, `alum`; defaults to
 `active`), an optional `execRole`, and optional `dateJoined` / `dateLeft` fields
 (`YYYY-MM-DD`). Status and vertical values are enforced with CHECK constraints.
 
-Teams store a unique, non-null `githubSlug`, generated on insertion and independent of
+Migration `0003_technical_vertical.sql` converts existing `tech` assignments to `technical`
+and replaces the CHECK constraint without changing memberships or lead flags.
+Coordinate this migration with deployment: RPC callers must send `technical`, not `tech`;
+old workers must not reconcile against the migrated database. Discord's vertical roles are named
+from these values too (`Technical Leads`, `<Team> | Technical`).
+
+Teams store a unique, non-null `teamSlug`, generated on insertion and independent of
 their display names. GitHub IDs (nullable) and Discord IDs are unique; email uniqueness
 uses `lower(email)`. Names are not unique. User creation and editing trim identities and
 lowercase email and GitHub IDs; an empty GitHub ID becomes null. Team creation rejects
@@ -47,16 +51,18 @@ Run these commands from this app's directory to initialize remote D1 using the
 database binding in `wrangler.jsonc`. No `.env` file is needed with Wrangler login:
 
 ```sh
-npm install
-npx wrangler login
-npm run db:migrate
+pnpm install
+pnpm exec wrangler login
+pnpm exec wrangler d1 migrations apply membership-db --remote
 ```
 
 The initial migration creates the tables. Wrangler tracks applied migrations,
 so rerunning is safe.
 
-After changing `src/db/schema.ts`, run `npm run db:generate`, review and commit
-the generated SQL and `drizzle/meta` files, then run `npm run db:migrate`.
+After changing `src/db/schema.ts`, run `pnpm db:generate`, review and commit
+the generated SQL and `drizzle/meta` files, then apply them with the command above. Check that
+generated SQL works on D1, which ignores `PRAGMA foreign_keys=OFF` in migrations (see
+`0002_team_slug.sql`).
 The deployed Worker accesses D1 through `this.env.membership_db`.
 
 ## Database access helpers
@@ -68,7 +74,7 @@ import { MembershipDatabase } from './db/access';
 
 const db = new MembershipDatabase(this.env.membership_db);
 const user = await db.getUser(userId);
-await db.assignVertical(userId, teamId, 'tech', true); // as lead
+await db.assignVertical(userId, teamId, 'technical', true); // as lead
 ```
 
 Available helpers include `createUser`, `updateUser`, `getUser`,
@@ -93,12 +99,49 @@ The Worker
 | `removeUserFromTeam(userId, teamId)` | removes every vertical on the team and its access |
 | `deactivateUser(userId)` | atomically marks the user inactive and removes D1 assignments, then removes external access |
 | `updateUser(userId, { name?, email?, githubId?, discordId? })` | edits the user; a changed or removed `githubId` moves their GitHub access (the old account is removed from the org, the new one set up) |
-| `makeExec(userId, execRole)` / `removeExec(userId)` | sets the exec role and exec access |
+| `makeExec(userId, execRole)` / `removeExec(userId)` | sets the exec role and exec access (services also get the previous role, if any); `removeExec` fully removes exec |
 | `createTeam(name)` / `deleteTeam(teamId)` | creates or deletes the team everywhere |
 | `syncTeam(teamId)` | reports how the team differs from D1 in every service; changes nothing |
 | `syncUser(userId)` | reports how one user differs from D1 in every service; changes nothing |
 | `syncService(service)` / `syncAll()` | comprehensively audits all modeled state in one or every service; changes nothing |
-| `autoFix(changes)` | makes the fixable changes a sync reported, up to a per-call limit (10 for GitHub, 25 for Notion); also returns `failedChanges: FailedChange[]`, `rejected: NeededChange[]` (manual or unsupported; never attempted), and the deferred changes as `changes` |
+| `autoFix(changes)` | attempts up to 50 fixable changes per call (the rest are returned as deferred; Notion attempts at most 25 of its own); also returns `failedChanges: FailedChange[]`, `rejected: NeededChange[]` (manual or unsupported; never attempted), and the deferred changes as `changes` |
+
+Every RPC returns `RPCResult`: `{ changes?: NeededChange[], failedServices: { [service]: Error? } }`
+(`src/service.ts`). A service that didn't complete is a key in `failedServices`; its value is the
+error if the service threw one, and undefined if it was blocked by a missing entity. Services
+return `ServiceResult`, `{ changes: NeededChange[], failed: boolean }`. A `NeededChange` is
+`{ service, kind, teamId?, userId?, target, reason, fixable, blocking }`.
+
+Before an action changes anything, each service checks the entities it needs:
+
+- A required entity that doesn't exist (a team, a group, the user's account) comes back as a
+  `blocking` change. The service then changes nothing and is listed in `failedServices`.
+- An entity that exists but isn't set up right (e.g. missing a repository role) comes back as an
+  non-blocking change, and the action still runs and counts as completed.
+- Syncs report drift without writing. Actions and selected fixes check required setup before writing.
+
+Pass `changes` to `autoFix`, which makes the `fixable` ones; the others need a person (e.g. a
+wrong `github_id`) and come back in `rejected`, never attempted. Errors and blocking preflight
+problems mark a service as failed (`failedServices`); deferred/rejected selections alone do not.
+Only some kinds are `blocking` (below); let the user choose which of the rest
+to pass. A change with no `userId` isn't about one D1 user: a shared entity, a setup problem,
+or an account that isn't in D1.
+Unknown kinds and service names are also rejected, not silently discarded or treated as stale.
+Every selected fix is validated up front against fresh D1 and service snapshots before writing.
+Stale or duplicate selections are returned in `failedChanges`, including already-completed removals
+(`StaleNeededChangeError` for GitHub).
+A selection that an earlier fix in the same call happens to satisfy (an invitation covering a
+team membership) is not a failure. Resubmit the changes `autoFix` returns (they
+were deferred); a request-budget guard can defer work before all 50 finish. Completed
+writes are not rolled back if a later write fails.
+GitHub and Discord selections are dependency-ordered before the 50-change cap is applied, so selected
+prerequisites run in earlier batches rather than blocking their dependants in the current batch.
+Unselected prerequisites and manual setup problems still block affected fixes before any writes.
+
+Failed API calls throw a `ServiceError` (fields `service`, `code`, `retryable`; GitHub's adds
+`status`) whose message starts with its code. Its fields survive Workers RPC, and `autoFix`
+returns the thrown error itself in each `failedChanges` entry. Recover failed actions by syncing
+current state, not by replaying an old RPC or correction.
 
 ### Syncing and `autoFix`
 
@@ -117,40 +160,6 @@ changes made by hand, or work an action couldn't finish.
    and `rejected`.
 5. Run the sync again; once everything matches D1 it returns no changes.
 
-Every RPC returns `RPCResult`: `{ changes?: NeededChange[], failedServices: { [service]: Error? } }`
-(`src/service.ts`). A service that didn't complete is a key in `failedServices`; its value is the
-error if the service threw one, and undefined if it was blocked by a missing entity. Services
-return `ServiceResult`, `{ changes: NeededChange[], failed: boolean }`. A `NeededChange` is
-`{ service, kind, teamId?, userId?, target, reason, fixable, blocking }`.
-
-Before an action changes anything, each service checks the entities it needs:
-
-- A required entity that doesn't exist (a team, a group, the user's account) comes back as a
-  `blocking` change. The service then changes nothing and is listed in `failedServices`.
-- An entity that exists but isn't set up right (e.g. missing a repository role) comes back as an
-  non-blocking change, and the action still runs and counts as completed.
-- Memberships are never checked by actions; the syncs report them. Syncs and `autoFix` don't
-  gate anything: a sync's `changes` are drift, almost all `fixable`.
-
-Pass `changes` to `autoFix`, which makes the `fixable` ones; the others need a person (e.g. a
-wrong `github_id`) and come back in `rejected`, never attempted. Only `failedChanges` mark a
-service as failed (`failedServices`); deferred and rejected changes are just returned. Only some kinds are `blocking` (below); let the user choose which of the rest
-to pass. A change with no `userId` is for an account that isn't in D1.
-Unknown kinds and service names are also rejected, not silently discarded or treated as stale.
-Every selected fix is validated once, up front, against fresh D1 reads and the per-RPC GitHub
-snapshot, before anything is written. A correction no longer justified (or selected twice) is
-returned as a `StaleNeededChangeError` in `failedChanges`, including already-completed removals.
-Stale and duplicate selections do not consume the ten valid-fix slots.
-A selection that an earlier fix in the same call happens to satisfy (an invitation covering a
-team membership) is not a failure. Resubmit the changes `autoFix` returns (they
-were deferred); a request-budget guard can defer work before ten changes finish. Completed
-writes are not rolled back if a later write fails.
-
-Failed API calls throw a `ServiceError` (fields `service`, `code`, `retryable`; GitHub's adds
-`status`) whose message starts with its code. Its fields survive Workers RPC, and `autoFix`
-returns the thrown error itself in each `failedChanges` entry. Recover failed actions by syncing
-current state, not by replaying an old RPC or correction.
-
 ## GitHub
 
 `GitHubService` uses `GitHubOrg` in `src/github/github-api.ts`: an Octokit-backed, per-RPC
@@ -160,22 +169,29 @@ Writes skip unchanged state and update the snapshot only after remote success. T
 grants are batched with GraphQL, falling back to REST for rejected mutations. Partial successes
 update only their own entries. Other writes use REST.
 
-- Every team has a GitHub team identified by its stored `githubSlug` (initially e.g.
+The installed Octokit core does not include the throttling plugin. `github-api.ts` spaces
+writes (including GraphQL POSTs) by a second and stops the RPC on a primary/secondary limit,
+respecting `Retry-After` and reset headers. Deferred fixes can be resubmitted after that delay.
+The 500/550-call guard is a separate runaway-work bound, not an account-wide quota manager.
+Concurrent isolates and other callers still share GitHub's quota; nothing here makes external
+mutations transactional or retries ambiguous writes automatically.
+
+- Every team has a GitHub team identified by its stored `teamSlug` (initially e.g.
   `UT Dining` → `ut-dining`). Changing the D1 display name does not change its identity.
   When recreating a missing team after a display-name change, its stored slug is used as
   the GitHub name if necessary to preserve that identity.
 - GitHub is the source of truth for repositories: a team's repositories are the ones its GitHub
   team has access to. Add or remove them in the GitHub team's settings.
-- The team has Write on its repositories. Every active `tech` member, lead or not, is a plain
-  member of it. Each team also has a child GitHub team, `<githubSlug>-leads` ("<name> Leads"),
-  holding exactly the team's tech leads, with Admin on the same repositories. Team slugs ending
+- The team has Write on its repositories. Every active `technical` member, lead or not, is a plain
+  member of it. Each team also has a child GitHub team, `<teamSlug>-leads` ("<name> Leads"),
+  holding exactly the team's technical leads, with Admin on the same repositories. Team slugs ending
   in `-leads` are rejected so the two never collide. Other verticals get no GitHub access.
   When the parent drops a repository, sync reports a non-blocking, fixable `remove_subteam_repo`
   for any access its leads subteam retains. Applying it removes only that subteam's grant;
   other teams' access stays intact.
 - Repositories have team access only: any direct collaborator is reported as
   `remove_repo_collaborator`. (The leads subteam's parent link is set on creation, not audited.)
-- Every active tech lead of any team is also on the org-wide leads group, which has the
+- Every active technical lead of any team is also on the org-wide leads group, which has the
   `all_repo_maintain` org role ("All-repository maintain": Maintain on every repository,
   including archived repositories and forks).
 - Every active exec is on the exec team, which has the `all_repo_admin` org role ("All-repository admin"), and
@@ -188,9 +204,9 @@ update only their own entries. Other writes use REST.
   service reports `GITHUB_FORBIDDEN`.
 - `GITHUB_EXEC_TEAM` and `GITHUB_LEADS_TEAM` are team *names*: slugified to find the team, used
   as-is to create it.
-- Org membership follows active tech assignments: active users with a tech assignment (and active execs) are in the
-  org, nobody else. Joining a tech team invites them; leaving their last tech assignment, losing
-  exec with no tech assignment, or being deactivated removes them (owners too). `onboardUser`
+- Org membership follows active technical assignments: active users with a technical assignment (and active execs) are in the
+  org, nobody else. Joining a technical team invites them; leaving their last technical assignment, losing
+  exec with no technical assignment, or being deactivated removes them (owners too). `onboardUser`
   only checks the account exists.
 - Only org invitations are ever sent, never repository invitations. New users get one
   `POST /orgs/{org}/invitations` with their org role and all existing teams D1 assigns them
@@ -224,7 +240,7 @@ need, so adding a fellow never reports `create_subteam`. Every other kind is non
 
 All sync scopes use one read-only audit. `syncTeam` includes only the chosen team's setup (team and
 subteam), memberships, every direct grant on its attached repositories, and account/invitation
-issues affecting its active tech members. It excludes other teams' memberships, reserved-group
+issues affecting its active technical members. It excludes other teams' memberships, reserved-group
 setup and org-wide corrections.
 `syncUser` includes the user's desired and extra memberships, org role, direct
 grants, related team setup and required group setup. `syncService("github")` audits every D1
@@ -239,7 +255,7 @@ GitHub account existence is checked only for active users. Inactive users' remai
 still reported for removal; an unwanted owner is removed rather than also being offered a demotion.
 
 When a user accepts their
-org invitation the webhook runs `addUserToTeam` for each of their tech teams and `makeExec` if
+org invitation the webhook runs `addUserToTeam` for each of their technical teams and `makeExec` if
 they're an exec. That also covers teams, roles or an exec role changed while they were pending
 (an invitation's own role can't change). A blocking change fails that action, to be fixed later,
 and a user who shouldn't be in the org is only reported (`remove_org_member`).
@@ -297,4 +313,61 @@ pnpm exec wrangler secret put GITHUB_WEBHOOK_SECRET
 For local testing, put the same values in `.dev.vars` (gitignored) with `GITHUB_ORG=LHD-Staging`
 to override the production org; the key can be quoted across lines or use `\n` escapes.
 
-`GITHUB_ORG`, `GITHUB_EXEC_TEAM` and `GITHUB_LEADS_TEAM` are set in `wrangler.jsonc`.
+`GITHUB_ORG`, `GITHUB_EXEC_TEAM` and `GITHUB_LEADS_TEAM` are vars set in the dashboard
+(`keep_vars` keeps them on deploy), like the Discord ones below.
+
+
+## Discord
+
+`discord-api.ts` wraps `@discordjs/rest` (rate-limit queues and retries), `discord-roles.ts` is pure
+role policy, and `discord-service.ts` is the `DiscordService`. Requests are stateless REST, so
+there's no session to cache. Wrangler vars/secrets: `DISCORD_APP_ID`, `DISCORD_GUILD_ID`, `DISCORD_TOKEN`.
+
+Every operation plans against one snapshot of D1 and the server (reads only), then:
+
+- **syncs** report the plan and change nothing;
+- **actions** apply their part of the plan only if nothing blocks it. Granting actions stop for any
+  blocking change; revoking actions (`removeUserFromTeam`, `deactivateUser`, `removeExec`,
+  `deleteTeam`) never wait for something to be created and only stop for setup problems;
+- **`autoFix`** applies selections a fresh sync still reports, after rejecting stale or duplicate
+  ones and blocking on a setup problem touching the selection, a Discord limit, or a prerequisite
+  the selection leaves out. Creations come first, so one pass fixes everything a sync reported.
+
+Only bot-wide problems (access, permissions, the Server Members Intent) block everything. The rest
+(ambiguous names, a channel's overwrites, onboarding) block only operations that touch that role,
+channel or the onboarding question. All onboarding changes are applied in one write.
+
+A write failing partway can't be rolled back; sync again to see what's left.
+
+- `users.discord_id` is the Discord **username**, matched exactly against the member list (listed
+  once per RPC; needs the Server Members Intent). A wrong or changed username shows up as
+  `user_not_in_guild`. Leads-thread changes target Discord user ids.
+- Roles are found by name (`Members`, `Leads`, `Technical Leads`, `<Team>`, `<Team> | Technical`,
+  exec roles, ...). Exec roles come from `users.exec_role`; directors also get their vertical's
+  Leads roles. Moving between exec roles is planned from D1, so the old role's access is dropped.
+- Each team has a channel named by its `team_slug` in **Project Channels** with the category's
+  permissions (`sync_channel` moves it there or resets drifted overwrites), and a private `Leads`
+  thread with invitations disabled whose members are the team's leads, all active execs, and the bot. Team
+  membership actions also remove anyone else from it. (Admins and anyone with
+  Manage Threads can also see private threads.) A new team member gets a best-effort welcome embed,
+  sent only by the action that first gives them the team role.
+- Execs are added to every team's leads thread when promoted, and to newly created teams' threads.
+  Removing exec drops that access except on teams they still lead; deactivation removes it entirely.
+  Syncs report missing or extra memberships for selected `autoFix` to repair.
+- `deleteTeam` empties the leads thread, deletes the team's roles, drops its onboarding option and
+  recomputes former members' shared ranks (`Leads`, `<Vertical> Fellows`, ...).
+- The onboarding question "Which projects do you want to follow?" offers one option per team,
+  pointing only at its channel. Other questions are never touched.
+- `bot_setup` and `setup_conflict` changes need a person; their reasons say what to fix and include
+  the install link where relevant. They cover: the bot missing from the server, missing permissions
+  (`DISCORD_PERMISSIONS_REQUIRED`, server-wide or through channel overwrites), roles at or above the
+  bot's, the Server Members Intent (Developer Portal), Community (for onboarding), ambiguous names,
+  and Discord's limits.
+- Channels are never deleted for you: `deleteTeam` and `syncService` report optional `delete_channel`
+  changes (targeting channel ids), applied only if you pass them to `autoFix` and onboarding no
+  longer uses the channel. `syncService` also reports optional `delete_role` for `<Team> | <Vertical>`
+  roles (and their `<Team>` role) that match no team. `createTeam` never adopts a same-named channel
+  from outside the category.
+
+`syncService` also reports `remove_orphan_leads_member` for leftover leads-thread members;
+its target is `<thread id>/<Discord user id>` so cleanups in different orphan channels remain distinct.

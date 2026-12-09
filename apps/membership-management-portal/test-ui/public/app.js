@@ -1,4 +1,4 @@
-const VERTICALS = ['product', 'tech', 'design']
+const VERTICALS = ['product', 'technical', 'design']
 const EXEC_ROLES = [
     'President',
     'Product Director',
@@ -23,7 +23,7 @@ const LHD_TEAMS = [
     'LHD Website',
 ]
 
-const data = { target: '', users: [], teams: [], assignments: [] }
+const data = { users: [], teams: [], assignments: [] }
 let pool = [] // changes the last sync or action reported
 let lastSync = null // re-run after fixes: D1 and GitHub, not this page, are the truth
 let outcome = null
@@ -210,10 +210,7 @@ function changesPanel() {
         const note = risky.length
             ? `\n\nThese remove access or teams:\n${risky.map((c) => `- ${c.kind} ${c.target}`).join('\n')}`
             : ''
-        if (
-            changes.length &&
-            confirmed(`Apply ${changes.length} change(s) to ${data.target}?${note}`)
-        )
+        if (changes.length && confirmed(`Apply ${changes.length} change(s)?${note}`))
             run('autoFix', changes)
     }
     return el(
@@ -265,7 +262,7 @@ function changesPanel() {
             el(
                 'span',
                 { class: 'muted' },
-                'Removals are not selected by default. autoFix applies up to 10 at a time.',
+                'Removals are not selected by default. autoFix applies up to 50 at a time.',
             ),
         ),
         el(
@@ -372,7 +369,7 @@ function outcomePanel() {
                 el(
                     'p',
                     { class: 'muted' },
-                    'Not attempted yet because of the 10-change cap or the request budget.',
+                    'Not attempted yet because of the 50-change cap or the request budget.',
                 ),
                 el('button', { onclick: () => run('autoFix', deferred) }, 'Resubmit deferred'),
             ),
@@ -528,7 +525,7 @@ function teamCard(team) {
     return el(
         'div',
         { class: 'card' },
-        el('h2', {}, team.name, ' ', el('code', { class: 'muted' }, team.githubSlug)),
+        el('h2', {}, team.name, ' ', el('code', { class: 'muted' }, team.teamSlug)),
         el(
             'table',
             {},
@@ -640,7 +637,6 @@ function historyPanel() {
 }
 
 function render() {
-    document.querySelector('#target').textContent = data.target || 'unknown target'
     document.querySelector('#busy').hidden = !busy
     const app = document.querySelector('#app')
     app.replaceChildren(

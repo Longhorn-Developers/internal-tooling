@@ -2,6 +2,7 @@ import { WorkerEntrypoint } from 'cloudflare:workers'
 import { Vertical } from './db/schema'
 import { GitHubService } from './github/github-service'
 import { handleGitHubWebhook } from './github/github-webhook'
+import { NotionService } from './notion/notion-service'
 import type {
     ExecRole,
     FailedServices,
@@ -40,7 +41,11 @@ export default { fetch: handleGitHubWebhook } satisfies ExportedHandler<Env>
 export class MembershipService extends WorkerEntrypoint {
     // instance (so services) per RPC call
     private readonly db = new MembershipDatabase(this.env.membership_db)
-    private readonly allServices: Service[] = [new GitHubService(this.env, this.db)]
+    private readonly allServices: Service[] = [
+        new GitHubService(this.env, this.db),
+        // Skipped until the Notion vars and secret are set, so it doesn't fail every RPC.
+        ...(this.env.NOTION_TOKEN_V2 ? [new NotionService(this.env, this.db)] : []),
+    ]
 
     private async run(
         action: (service: Service) => Promise<ServiceResult>,

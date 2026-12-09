@@ -98,7 +98,24 @@ The Worker
 | `syncTeam(teamId)` | reports how the team differs from D1 in every service; changes nothing |
 | `syncUser(userId)` | reports how one user differs from D1 in every service; changes nothing |
 | `syncService(service)` / `syncAll()` | comprehensively audits all modeled state in one or every service; changes nothing |
-| `autoFix(changes)` | attempts up to 10 valid changes per service; also returns `failedChanges: FailedChange[]`, `rejected: NeededChange[]` (manual or unsupported; never attempted), and the deferred changes as `changes` |
+| `autoFix(changes)` | makes the fixable changes a sync reported, up to a per-call limit (10 for GitHub, 25 for Notion); also returns `failedChanges: FailedChange[]`, `rejected: NeededChange[]` (manual or unsupported; never attempted), and the deferred changes as `changes` |
+
+### Syncing and `autoFix`
+
+Actions change a service as D1 changes. Syncs and `autoFix` catch everything else: drift from
+changes made by hand, or work an action couldn't finish.
+
+1. Run a sync (`syncTeam`, `syncUser`, `syncService` or `syncAll`). It compares D1 with each
+   service and returns needed changes without changing anything, e.g.
+   `set_teamspace_role: x@utexas.edu should be a teamspace owner of UT Dining`.
+2. Review the list. `fixable` changes can be made automatically; the rest need a person (an
+   account that isn't in D1, a wrong `github_id`, duplicate teamspaces).
+3. Pass the changes you approve to `autoFix`: all of them, or only some (e.g. only additions).
+   It re-checks them against a fresh sync first, so a stale or already-made change is never
+   applied, then makes the rest: teams before memberships.
+4. Resubmit any changes it returns as deferred (the per-call limit), and handle `failedChanges`
+   and `rejected`.
+5. Run the sync again; once everything matches D1 it returns no changes.
 
 Every RPC returns `RPCResult`: `{ changes?: NeededChange[], failedServices: { [service]: Error? } }`
 (`src/service.ts`). A service that didn't complete is a key in `failedServices`; its value is the

@@ -2,9 +2,9 @@ name: Wrangler Safety Check
 
 on:
   push:
-    branches: [ main, membership-management-portal ]
+    branches: [ main, membership-management-portal, mcp-server ]
   pull_request:
-    branches: [ main, membership-management-portal ]
+    branches: [ main, membership-management-portal, mcp-server ]
 
 jobs:
   wrangler-safety-check:

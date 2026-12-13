@@ -210,7 +210,7 @@ mutations transactional or retries ambiguous writes automatically.
   person. The GitHub App needs permission to read and assign organization roles; without it the
   service reports `GITHUB_FORBIDDEN`.
 - `EXEC_TEAM_NAME` and `GITHUB_LEADS_TEAM` are team *names*: slugified to find the team, used
-  as-is to create it. `EXEC_TEAM_NAME` is shared with Notion (the exec teamspace's name), and no
+  as-is to create it. `EXEC_TEAM_NAME` names the GitHub exec team, and no
   D1 team may take either name.
 - Org membership follows active technical assignments: active users with a technical assignment (and active execs) are in the
   org, nobody else. Joining a technical team invites them; leaving their last technical assignment, losing
@@ -382,33 +382,44 @@ its target is `<thread id>/<Discord user id>` so cleanups in different orphan ch
 
 ## Notion
 
-Notion's public API can't manage members, so `notion-api.ts` calls the private endpoints Notion's
-web app uses, signed in as a service account. They're undocumented and can change without notice.
-`notion-service.ts` is the `NotionService`. Wrangler vars: `NOTION_WORKSPACE_ID`,
-`NOTION_SERVICE_USER_ID`, `NOTION_SERVICE_EMAIL`; the exec teamspace is named `EXEC_TEAM_NAME`.
+`notion-api.ts` calls the private endpoints Notion's web app uses, signed in as a workspace-owner
+service account. They're undocumented and can change without notice. In addition to
+`NOTION_WORKSPACE_ID`, `NOTION_SERVICE_USER_ID`, and `NOTION_SERVICE_EMAIL`, set these vars in
+the Worker dashboard and shared `.dev.vars`:
+
+| Variable | Value |
+| --- | --- |
+| `NOTION_EXEC_GROUP_NAME` | `Executive Board` |
+| `NOTION_DESIGN_TEAM_NAME` | `Design Team` |
+| `NOTION_COMMUNICATIONS_TEAMSPACE_NAME` | `Communications` |
+| `NOTION_ADMINISTRATIVE_TEAMSPACE_NAME` | `Administrative` |
 
 - **Login:** the `NotionSession` Durable Object holds the session. Without one it emails
   `NOTION_SERVICE_EMAIL` a login code; Email Routing hands that email to the worker's `email`
   handler, which finishes the login. An RPC waits up to a minute after the email was sent; until
   then it reports `account_setup` (`NOTION_LOGGING_IN`). Sessions are renewed after 30 days. Each
   step logs a `Notion login:` line (never the code or session).
-- **Who gets what:** each team has a teamspace with the team's name; every active member of the
-  team (any vertical) is on it, leads as teamspace owners. Active execs are on the exec teamspace.
-  Users are matched to Notion accounts by email. Anyone on neither is removed from the workspace.
+- **Who gets what:** each D1 team has a group and an open teamspace with the team's name. Active
+  members join the group; leads own the group and are direct owners of the teamspace. The team
+  group is a teamspace member and the Executive Board group is a teamspace owner. Design Team
+  follows the same rules across design assignments on every team. Active execs are owners of the
+  Executive Board group, which also owns the closed Communications and Administrative teamspaces.
+  Users are matched by email. Anyone outside the managed rosters is removed from the workspace,
+  except the service account.
 - **Workspace roles:** execs are workspace owners; everyone else gets the plan's non-owner role
   (`member` on Plus and up, `restricted_member` on Free), read from the workspace's plan only when
   needed. Actions set the role of someone new to the workspace, `makeExec` promotes and
   `removeExec` demotes; any other wrong role is a `set_workspace_role` change syncs report. The
-  service account is never touched, and no D1 user may have its email.
-- **Blocking:** a missing (`create_teamspace`) or archived (`restore_teamspace`) teamspace blocks
-  granting actions; several with one name (`duplicate_teamspace`) need a person. `createTeam` never
-  adopts an existing teamspace, archived ones included (`teamspace_conflict`). Only a teamspace's
-  owners can change its members, so one the service account doesn't own (made outside the portal)
-  needs a person to make it an owner (`unowned_teamspace`). Setup problems (the
-  login, the service account not in `NOTION_WORKSPACE_ID`, an unknown plan) are `account_setup`.
-- Every action reads everything it needs before its first write. Revoking actions skip what's
-  already gone; `deleteTeam` archives the teamspace (Notion has no delete) and removes members left
-  with no access from the workspace.
-- Syncs also report `set_member`, `remove_member`, `remove_from_workspace` and `archive_teamspace`
-  (a teamspace no team has). `autoFix` applies the valid selections a fresh sync still reports,
-  teamspaces first.
+  service account is kept, and no D1 user may have its email. A workspace plan that only offers
+  restricted membership for a lead reports `group_owner_role`: restricted members can't own groups.
+- **Blocking:** missing groups or teamspaces and archived teamspaces must be created or restored
+  first. Duplicate names and ownership or group management problems need an admin. `createTeam`
+  does not adopt an existing Notion group or teamspace. The service account needs ownership of
+  teamspaces it manages, including Communications and Administrative.
+- **Sync and fixes:** sync checks the open/closed setting, direct user and group grants on managed
+  teamspaces, and member roles and strays in managed groups. The default teamspace and archived
+  teamspaces are exempt. Unmanaged active teamspaces are reported for archiving; unrelated groups
+  are left alone. Before attaching a group, fix its stray members so they don't gain access.
+  Run sync again after creating or restoring missing resources to see their membership changes.
+- **Deletion:** deleting a team archives the teamspace, clears the team's managed group
+  memberships, and removes people from the workspace if they have no remaining managed access.

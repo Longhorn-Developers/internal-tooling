@@ -13,11 +13,35 @@ export type TeamspaceRole = 'owner' | 'member'
 export type WorkspaceRole = 'owner' | 'membership_admin' | 'member' | 'restricted_member'
 /** `role` is unknown for someone who joined during this RPC. */
 export type Member = { emails: string[]; role?: WorkspaceRole }
-export type Teamspace = { id: string; name: string; archived: boolean; isDefault: boolean }
+export type AccessLevel = 'open' | 'closed'
+export type Teamspace = {
+    id: string
+    name: string
+    archived: boolean
+    isDefault: boolean
+    accessLevel: string
+}
+export type Group = { id: string; name: string; managedBy: string }
+export type Entity =
+    | { entity_type: 'user'; user_id: string }
+    | { entity_type: 'group'; group_id: string }
+type TeamspaceRecord = {
+    settings: { invite_access?: string }
+    permissions: { type: string; role: string; team_id?: string }[]
+}
+type TeamOperation = { path: string[]; command: 'update' | 'setPermissionItem'; args: object }
 
 const lc = (value: string) => value.toLowerCase()
 
-const READS = new Set(['getVisibleUsers', 'getSpaces', 'getTeamsV2', 'getEntitiesInTeam'])
+const READS = new Set([
+    'getVisibleUsers',
+    'getSpaces',
+    'getTeamsV2',
+    'getEntitiesInTeam',
+    'syncRecordValues',
+    'getAllSpacePermissionGroupsWithMemberCount',
+    'getSpacePermissionGroupMembers',
+])
 
 const codeOf = (status: number, message: string) => {
     if (status === 401) return 'NOTION_SESSION_EXPIRED' // logged out, expired or mismatched session
@@ -211,6 +235,104 @@ export class NotionWorkspace {
         member.role = role
     }
 
+    async addToWorkspace(userId: string, email: string, role: WorkspaceRole): Promise<void> {
+        const members = await this.members()
+        if (members.has(userId)) return
+        await this.call('addMembersToSpace', {
+            spaceId: this.spaceId,
+            userIds: [userId],
+            membershipType: role,
+        })
+        members.set(userId, { emails: [lc(email)], role })
+    }
+
+    groups(): Promise<Group[]> {
+        return this.once('groups', async () => {
+            const { groupsWithMemberCount } = await this.call<{
+                groupsWithMemberCount: {
+                    group: { group_id: string; name: string }
+                    managedBy: string
+                }[]
+            }>('getAllSpacePermissionGroupsWithMemberCount', { spaceId: this.spaceId })
+            return groupsWithMemberCount.map(({ group, managedBy }) => ({
+                id: group.group_id,
+                name: group.name,
+                managedBy,
+            }))
+        })
+    }
+
+    async createGroup(name: string): Promise<void> {
+        const groups = await this.groups()
+        const { groupId } = await this.call<{ groupId: string }>(
+            'createPermissionGroup',
+            { spaceId: this.spaceId, name },
+            false,
+        )
+        groups.push({ id: groupId, name, managedBy: 'admin_managed' })
+    }
+
+    groupMembers(groupId: string): Promise<Map<string, TeamspaceRole>> {
+        return this.once(`group:${groupId}`, async () => {
+            const { groupUsersMap } = await this.call<{
+                groupUsersMap: Record<string, { userIds: string[] }>
+            }>('getSpacePermissionGroupMembers', { spaceId: this.spaceId, groupIds: [groupId] })
+            const userIds = groupUsersMap[groupId]?.userIds ?? []
+            const table = 'space_permission_group_member'
+            const members = new Map<string, TeamspaceRole>()
+            for (let offset = 0; offset < userIds.length; offset += 50) {
+                const ids = userIds.slice(offset, offset + 50)
+                const records = await this.records<{ membership_type: TeamspaceRole }>(
+                    table,
+                    ids.map((id) => `${id}|${groupId}|${this.spaceId}`),
+                )
+                for (const [index, record] of records.entries()) {
+                    if (record.membership_type !== 'owner' && record.membership_type !== 'member')
+                        throw new Error('Notion returned an unknown group membership role')
+                    members.set(ids[index], record.membership_type)
+                }
+            }
+            return members
+        })
+    }
+
+    async setGroupMember(groupId: string, userId: string, role?: TeamspaceRole): Promise<void> {
+        const members = await this.groupMembers(groupId)
+        const current = members.get(userId)
+        if (current === role) return
+        const update = (operation: object) =>
+            this.call('updatePermissionGroupMembers', { spaceId: this.spaceId, groupId, operation })
+        if (!role) {
+            await update({ op: 'remove', userIds: [userId] }).catch(ignoreMissing)
+            members.delete(userId)
+            return
+        }
+        if (!current) {
+            await update({ op: 'add', userIds: [userId] })
+            members.set(userId, 'member')
+        }
+        if (members.get(userId) !== role) {
+            await update({ op: 'setRole', updates: [{ userId, membershipType: role }] })
+            members.set(userId, role)
+        }
+    }
+
+    private async records<T>(table: string, ids: string[]): Promise<T[]> {
+        const { recordMap } = await this.call<{
+            recordMap: Record<string, Record<string, { value?: { value?: T } }>>
+        }>('syncRecordValues', {
+            requests: ids.map((id) => ({
+                pointer: { table, id, spaceId: this.spaceId },
+                version: -1,
+            })),
+        })
+        return ids.map((id) => {
+            const value = recordMap[table]?.[id]?.value?.value
+            if (!value) throw new Error(`Notion did not return a readable ${table} record`)
+            return value
+        })
+    }
+
     /** The user ID for an email, creating a placeholder account (Notion emails them) if it has none. */
     async userIdFor(email: string): Promise<string> {
         return (
@@ -221,6 +343,8 @@ export class NotionWorkspace {
                     preferredLocaleOrigin: 'inferred_from_inviter',
                     preferredLocale: 'en-US',
                 })
+                const member = (await this.members()).get(userId)
+                if (member && !member.emails.includes(lc(email))) member.emails.push(lc(email))
                 return userId
             })
         )
@@ -234,10 +358,12 @@ export class NotionWorkspace {
             userIds: [userId],
             spaceId: this.spaceId,
             revokeUserTokens: false,
-        })
+        }).catch(ignoreMissing)
         members.delete(userId)
-        for (const [key, value] of this.cache)
-            if (key.startsWith('teamspace:')) (await value).delete(userId)
+        for (const [key, value] of this.cache) {
+            if (key.startsWith('teamspace:') || key.startsWith('group:'))
+                (await value).delete(userId)
+        }
     }
 
     // Teamspaces
@@ -245,16 +371,28 @@ export class NotionWorkspace {
     teamspaces(): Promise<Map<string, Teamspace>> {
         return this.once('teamspaces', async () => {
             // Joined/UnjoinedActive are relative to the service account, so ask for every type.
-            const { teams = [] } = await this.call<{
-                teams?: { id: string; type: string; title: string; isDefaultTeam: boolean }[]
+            const { teams } = await this.call<{
+                teams: {
+                    id: string
+                    type: string
+                    title: string
+                    isDefaultTeam: boolean
+                    accessLevel: string
+                }[]
             }>('getTeamsV2', {
                 spaceId: this.spaceId,
                 teamTypes: ['Joined', 'UnjoinedActive', 'Archived'],
             })
             return new Map(
-                teams.map(({ id, type, title, isDefaultTeam }) => [
+                teams.map(({ id, type, title, isDefaultTeam, accessLevel }) => [
                     id,
-                    { id, name: title, archived: type === 'Archived', isDefault: isDefaultTeam },
+                    {
+                        id,
+                        name: title,
+                        archived: type === 'Archived',
+                        isDefault: isDefaultTeam,
+                        accessLevel,
+                    },
                 ]),
             )
         })
@@ -271,7 +409,7 @@ export class NotionWorkspace {
     }
 
     /** Not idempotent: Notion makes another teamspace with the same name. */
-    async createTeamspace(name: string): Promise<void> {
+    async createTeamspace(name: string, accessLevel: AccessLevel): Promise<void> {
         const teamspaces = await this.teamspaces()
         const { teamId: id } = await this.call<{ teamId: string }>(
             'createTeam',
@@ -280,65 +418,110 @@ export class NotionWorkspace {
                 name,
                 description: '',
                 isDefault: false,
-                accessLevel: 'closed', // anyone can see it; only members invited by the portal join
+                accessLevel,
             },
             false,
         )
-        teamspaces.set(id, { id, name, archived: false, isDefault: false })
+        teamspaces.set(id, { id, name, archived: false, isDefault: false, accessLevel })
         this.cache.set(`teamspace:${id}`, Promise.resolve(new Map([[this.actor, 'owner']])))
+    }
+
+    teamspaceSettings(id: string): Promise<TeamspaceRecord> {
+        return this.once(`settings:${id}`, async () => {
+            const [record] = await this.records<TeamspaceRecord>('team', [id])
+            if (!record.settings || !Array.isArray(record.permissions))
+                throw new Error('Notion did not return teamspace settings and permissions')
+            return record
+        })
+    }
+
+    async setAccessLevel(team: Teamspace, accessLevel: AccessLevel): Promise<void> {
+        if (team.accessLevel === accessLevel) return
+        const { settings, permissions } = await this.teamspaceSettings(team.id)
+        const everyone = permissions.find((p) => p.type === 'space_permission')
+        const member = permissions.find((p) => p.type === 'explicit_team_permission')
+        const role =
+            accessLevel === 'closed'
+                ? 'none'
+                : everyone && everyone.role !== 'none'
+                  ? everyone.role
+                  : (member?.role ?? 'editor')
+        await this.updateTeam(team.id, 'teamActions.setTeamAccessLevel', [
+            {
+                path: ['settings'],
+                command: 'update',
+                args: {
+                    visibility: 'space_members',
+                    space_member_join_access: accessLevel === 'open' ? 'self_join' : 'invite_only',
+                    invite_access: accessLevel === 'open' ? 'team_members' : settings.invite_access,
+                },
+            },
+            {
+                path: ['permissions'],
+                command: 'setPermissionItem',
+                args: { type: 'space_permission', role },
+            },
+        ])
+        team.accessLevel = accessLevel
+        this.cache.delete(`settings:${team.id}`)
     }
 
     /** Archiving is the only deletion Notion offers. */
     async setArchived(teamId: string, archived: boolean): Promise<void> {
         const teamspace = (await this.teamspaces()).get(teamId)
         if (!teamspace || teamspace.archived === archived) return
+        await this.updateTeam(
+            teamId,
+            archived ? 'teamsHelpers.archiveTeam' : 'teamsHelpers.restoreArchivedTeam',
+            [
+                {
+                    path: [],
+                    command: 'update',
+                    args: {
+                        archived_by: archived ? this.actor : null,
+                        archived_at: archived ? Date.now() : null,
+                        is_default: false,
+                    },
+                },
+            ],
+        )
+        Object.assign(teamspace, { archived, isDefault: false })
+    }
+
+    private async updateTeam(
+        teamId: string,
+        userAction: string,
+        operations: TeamOperation[],
+    ): Promise<void> {
         await this.call('saveTransactionsFanout', {
             requestId: crypto.randomUUID(),
             transactions: [
                 {
                     id: crypto.randomUUID(),
                     spaceId: this.spaceId,
-                    debug: {
-                        userAction: archived
-                            ? 'teamsHelpers.archiveTeam'
-                            : 'teamsHelpers.restoreArchivedTeam',
-                    },
-                    operations: [
-                        {
-                            pointer: { table: 'team', id: teamId, spaceId: this.spaceId },
-                            path: [],
-                            command: 'update',
-                            args: {
-                                archived_by: archived ? this.actor : null,
-                                archived_at: archived ? Date.now() : null,
-                                is_default: false,
-                            },
-                        },
-                    ],
+                    debug: { userAction },
+                    operations: operations.map((operation) => ({
+                        pointer: { table: 'team', id: teamId, spaceId: this.spaceId },
+                        ...operation,
+                    })),
                 },
             ],
         })
-        Object.assign(teamspace, { archived, isDefault: false })
     }
 
     // Teamspace members
 
-    /** A teamspace's users and their roles; groups on it aren't included. */
+    /** Explicit teamspace permissions, including groups. Group keys are prefixed with `group:`. */
     teamspaceMembers(teamId: string): Promise<Map<string, TeamspaceRole>> {
         return this.once(`teamspace:${teamId}`, async () => {
-            const { entities = [] } = await this.call<{
-                entities?: { entity_type: string; user_id?: string; type: TeamspaceRole }[]
+            const { entities } = await this.call<{
+                entities: (Entity & { type: TeamspaceRole })[]
             }>('getEntitiesInTeam', { teamId, spaceId: this.spaceId })
-            return new Map(
-                entities.flatMap(({ entity_type, user_id, type }) =>
-                    entity_type === 'user' && user_id ? [[user_id, type]] : [],
-                ),
-            )
+            return new Map(entities.map((entity) => [entityKey(entity), entity.type]))
         })
     }
 
-    /** Gives a user this role on a teamspace, adding them to the workspace too if they aren't in it. */
-    async setTeamspaceMember(teamId: string, userId: string, role: TeamspaceRole): Promise<void> {
+    async setTeamspaceMember(teamId: string, entity: Entity, role: TeamspaceRole): Promise<void> {
         // Notion would quietly add them to an archived teamspace.
         if ((await this.teamspaces()).get(teamId)?.archived !== false)
             throw new ServiceError(
@@ -348,10 +531,11 @@ export class NotionWorkspace {
                 `Teamspace ${teamId} doesn't exist or is archived`,
             )
         const members = await this.teamspaceMembers(teamId)
-        const current = members.get(userId)
+        const key = entityKey(entity)
+        const current = members.get(key)
         if (current === role) return
 
-        const member = { entity_type: 'user', user_id: userId, type: role }
+        const member = { ...entity, type: role }
         await this.call(
             'updateTeamMembers',
             current
@@ -360,26 +544,28 @@ export class NotionWorkspace {
                       spaceId: this.spaceId,
                       teamId,
                       operations: [{ op: 'add', member }],
-                      addNewMembersToSpace: true,
                   },
         )
-        members.set(userId, role)
-        // They may have just joined the workspace, with a role Notion picked.
-        const workspace = await this.members()
-        if (!workspace.has(userId)) workspace.set(userId, { emails: [] })
+        members.set(key, role)
     }
 
-    async removeTeamspaceMember(teamId: string, userId: string): Promise<void> {
+    async removeTeamspaceMember(teamId: string, entity: Entity): Promise<void> {
         if (!(await this.teamspaces()).has(teamId)) return
         const members = await this.teamspaceMembers(teamId)
-        if (!members.has(userId)) return
+        const key = entityKey(entity)
+        if (!members.has(key)) return
         await this.call('updateTeamMembers', {
             spaceId: this.spaceId,
             teamId,
-            operations: [{ op: 'remove', target: { entity_type: 'user', user_id: userId } }],
-        }).catch((e) => {
-            if (!(e instanceof ServiceError && e.code === 'NOTION_NOT_FOUND')) throw e
-        })
-        members.delete(userId)
+            operations: [{ op: 'remove', target: entity }],
+        }).catch(ignoreMissing)
+        members.delete(key)
     }
+}
+
+const entityKey = (entity: Entity) =>
+    entity.entity_type === 'user' ? entity.user_id : `group:${entity.group_id}`
+
+const ignoreMissing = (error: unknown) => {
+    if (!(error instanceof ServiceError && error.code === 'NOTION_NOT_FOUND')) throw error
 }

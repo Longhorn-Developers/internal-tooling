@@ -195,7 +195,16 @@ export class MembershipService extends WorkerEntrypoint {
         if (
             slugUnavailable(
                 slug,
-                [this.env.EXEC_TEAM_NAME, this.env.GITHUB_LEADS_TEAM].map(teamSlugOf),
+                [
+                    this.env.EXEC_TEAM_NAME,
+                    this.env.GITHUB_LEADS_TEAM,
+                    this.env.NOTION_EXEC_GROUP_NAME,
+                    this.env.NOTION_DESIGN_TEAM_NAME,
+                    this.env.NOTION_COMMUNICATIONS_TEAMSPACE_NAME,
+                    this.env.NOTION_ADMINISTRATIVE_TEAMSPACE_NAME,
+                ]
+                    .filter(Boolean)
+                    .map(teamSlugOf),
             )
         ) {
             throw new Error(

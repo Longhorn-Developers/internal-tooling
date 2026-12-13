@@ -23,7 +23,7 @@ const keep = (jar: Map<string, string>, res: Response) => {
 }
 const header = (jar: Map<string, string>) =>
     [...jar].map(([name, value]) => `${name}=${value}`).join('; ')
-const ago = (time: number) => `${Math.round((Date.now() - time) / 1000)}s ago`
+const since = (time: number) => `${Math.round((Date.now() - time) / 1000)}s`
 const log = (message: string) => console.log(`Notion login: ${message}`)
 const fail = (message: string) => {
     console.error(`Notion login: ${message}`)
@@ -49,18 +49,13 @@ export class NotionSession extends DurableObject {
         const stored = await this.ctx.storage.get<Stored>('session')
         if (stored) {
             if (Date.now() - stored.loggedInAt > REFRESH_AFTER) {
-                log(`the session is from ${ago(stored.loggedInAt)}; replacing it in the background`)
+                log('the session is over 30 days old; replacing it in the background')
                 this.ctx.waitUntil(this.login())
             }
             return { token: stored.token, version: stored.version }
         }
-        const sentAt = await this.login()
-        const session = await Promise.race([
-            next.promise,
-            scheduler.wait(Math.max(sentAt + WAIT - Date.now(), 0)).then(() => null),
-        ])
-        if (!session) log(`no session yet; the login email was sent ${ago(sentAt)}`)
-        return session
+        const left = Math.max((await this.login()) + WAIT - Date.now(), 0)
+        return Promise.race([next.promise, scheduler.wait(left).then(() => null)])
     }
 
     /** Notion rejected `token`: forget it (unless a newer one replaced it) and get the next one. */
@@ -82,7 +77,6 @@ export class NotionSession extends DurableObject {
         const pending = await this.ctx.storage.get<Pending>('pending')
         if (!pending?.csrfState)
             return console.warn('Notion login: dropped a login email: none was sent')
-        log(`got the login email sent ${ago(pending.sentAt)}`)
 
         let res: Response
         try {
@@ -116,7 +110,7 @@ export class NotionSession extends DurableObject {
             loggedInAt: Date.now(),
         })
         await this.ctx.storage.delete('pending')
-        log(`logged in as NOTION_SERVICE_USER_ID with client ${pending.version}`)
+        log(`logged in; the email took ${since(pending.sentAt)}`)
         this.next?.resolve({ token, version: pending.version })
         this.next = undefined
     }
@@ -132,7 +126,7 @@ export class NotionSession extends DurableObject {
             const pending = await this.ctx.storage.get<Pending>('pending')
             // One without csrfState is from before it was kept, and can't finish.
             if (pending?.csrfState && Date.now() - pending.sentAt < RESEND_AFTER) {
-                log(`still waiting for the login email sent ${ago(pending.sentAt)}`)
+                log(`still waiting for the login email sent ${since(pending.sentAt)} ago`)
                 return pending.sentAt
             }
 
@@ -201,9 +195,7 @@ export class NotionSession extends DurableObject {
                 csrfState,
                 cookies: header(jar),
             })
-            log(
-                `emailed a login code to NOTION_SERVICE_EMAIL (client ${version}, cookies: ${[...jar.keys()].join(', ') || 'none'})`,
-            )
+            log('emailed a login code to NOTION_SERVICE_EMAIL')
             return sentAt
         })().finally(() => (this.sending = undefined)))
     }

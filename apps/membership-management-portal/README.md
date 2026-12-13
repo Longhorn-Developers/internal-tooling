@@ -402,7 +402,9 @@ web app uses, signed in as a service account. They're undocumented and can chang
   service account is never touched, and no D1 user may have its email.
 - **Blocking:** a missing (`create_teamspace`) or archived (`restore_teamspace`) teamspace blocks
   granting actions; several with one name (`duplicate_teamspace`) need a person. `createTeam` never
-  adopts an existing teamspace, archived ones included (`teamspace_conflict`). Setup problems (the
+  adopts an existing teamspace, archived ones included (`teamspace_conflict`). Only a teamspace's
+  owners can change its members, so one the service account doesn't own (made outside the portal)
+  needs a person to make it an owner (`unowned_teamspace`). Setup problems (the
   login, the service account not in `NOTION_WORKSPACE_ID`, an unknown plan) are `account_setup`.
 - Every action reads everything it needs before its first write. Revoking actions skip what's
   already gone; `deleteTeam` archives the teamspace (Notion has no delete) and removes members left

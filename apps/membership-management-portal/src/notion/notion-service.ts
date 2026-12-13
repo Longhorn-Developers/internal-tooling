@@ -13,6 +13,7 @@ const kinds = {
     restore_teamspace: { blocking: true },
     duplicate_teamspace: { blocking: true, manual: true },
     teamspace_conflict: { blocking: true, manual: true },
+    unowned_teamspace: { blocking: true, manual: true },
     set_member: {},
     remove_member: {},
     remove_from_workspace: {},
@@ -73,7 +74,7 @@ export class NotionService extends Service {
     }
 
     async removeUserFromTeam(user: User, team: Team): Promise<ServiceResult> {
-        return this.revoke(user, team.name)
+        return this.revoke(user, { name: team.name, teamId: team.id })
     }
 
     /** Notion access comes with a team or exec role, so a new user gets nothing yet. */
@@ -97,7 +98,7 @@ export class NotionService extends Service {
 
     /** Off the exec teamspace, and no longer a workspace owner. */
     async removeExec(user: User): Promise<ServiceResult> {
-        return this.revoke(user, this.env.EXEC_TEAM_NAME, true)
+        return this.revoke(user, { name: this.env.EXEC_TEAM_NAME }, true)
     }
 
     /** Never adopts a teamspace from elsewhere, or an archived one: its members and pages come with it. */
@@ -359,10 +360,10 @@ export class NotionService extends Service {
     }
 
     /**
-     * Takes the user off the named teamspace (and with `demote`, down to the non-owner role), or
+     * Takes the user off the slot's teamspaces (and with `demote`, down to the non-owner role), or
      * out of the workspace once they have no access. Everything is read before the first write.
      */
-    private async revoke(user: User, name?: string, demote = false) {
+    private async revoke(user: User, slot?: Omit<Slot, 'roster'>, demote = false) {
         const notionId = await this.ws.memberId(user.email)
         if (!notionId || notionId === this.ws.actor) return this.done([])
         if (!(await this.keepsAccess(user))) {
@@ -370,9 +371,14 @@ export class NotionService extends Service {
             return this.done([])
         }
         const role = demote ? await this.roleOf(user) : undefined
-        const named = name ? await this.ws.teamspacesNamed(name) : []
+        const named = slot ? await this.ws.teamspacesNamed(slot.name) : []
         const teamspaces = named.filter((t) => !t.archived)
-        for (const { id } of teamspaces) await this.ws.teamspaceMembers(id)
+        const blocked = []
+        for (const teamspace of teamspaces) {
+            const change = await this.unowned(teamspace, slot?.teamId)
+            if (change) blocked.push(change)
+        }
+        if (blocked.length) return { changes: blocked, failed: true }
 
         for (const { id } of teamspaces) await this.ws.removeTeamspaceMember(id, notionId)
         if (role) await this.ws.setWorkspaceRole(notionId, role)
@@ -384,11 +390,22 @@ export class NotionService extends Service {
         return user.status === 'active' && user.execRole ? 'owner' : this.ws.nonOwnerRole()
     }
 
-    /** The slot's one active teamspace, or the change that would give it one. */
+    /**
+     * Only a teamspace's owners can change its members, so the service account has to be one; a
+     * teamspace made outside the portal may not have it.
+     */
+    private async unowned(teamspace: Teamspace, teamId?: string) {
+        if ((await this.ws.teamspaceMembers(teamspace.id)).get(this.ws.actor) === 'owner')
+            return undefined
+        const reason = `Make ${this.env.NOTION_SERVICE_EMAIL} an owner of the ${teamspace.name} teamspace, so the portal can manage its members`
+        return this.change('unowned_teamspace', teamspace.name, reason, { teamId })
+    }
+
+    /** The slot's one active teamspace the service account owns, or the change that would give it one. */
     private async resolve({ name, teamId }: Slot): Promise<Teamspace | NeededChange> {
         const named = await this.ws.teamspacesNamed(name)
         const active = named.filter((t) => !t.archived)
-        if (active.length === 1) return active[0]
+        if (active.length === 1) return (await this.unowned(active[0], teamId)) ?? active[0]
         // Several (even all archived) are ambiguous: a person picks the one to keep.
         if (named.length > 1)
             return this.change(
@@ -404,13 +421,14 @@ export class NotionService extends Service {
             : this.change('create_teamspace', name, `${name} has no Notion teamspace`, { teamId })
     }
 
-    /** Creates or restores the slot's teamspace; returns the change if a person has to pick one. */
+    /** Creates or restores the slot's teamspace; returns the change if a person has to step in. */
     private async ensure(slot: Slot): Promise<NeededChange | undefined> {
         const found = await this.resolve(slot)
         if (!('kind' in found)) return undefined
-        if (found.kind === 'duplicate_teamspace') return found
         if (found.kind === 'create_teamspace') await this.ws.createTeamspace(slot.name)
-        else await this.ws.setArchived((await this.ws.teamspacesNamed(slot.name))[0].id, false)
+        else if (found.kind === 'restore_teamspace')
+            await this.ws.setArchived((await this.ws.teamspacesNamed(slot.name))[0].id, false)
+        else return found
         return undefined
     }
 

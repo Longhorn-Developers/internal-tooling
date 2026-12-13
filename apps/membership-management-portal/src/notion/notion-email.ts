@@ -20,13 +20,7 @@ export async function handleNotionEmail(message: ForwardableEmailMessage, env: E
             .replace(/&#(\d+);/g, (_, code: string) => String.fromCharCode(Number(code))),
     ).get('password')
     const code = line ?? linked
-    if (!code)
-        return console.error(
-            `Notion login: dropped an email from ${message.from}: no login code in it`,
-        )
-    // Never the code (or the subject, which may hold it): it signs in as the service account.
-    console.log(
-        `Notion login: the email has a ${code.length}-character code (from the ${line ? 'text' : 'link'}${line && linked && line !== linked ? "; the link's differs" : ''})`,
-    )
+    // Notion also sends other mail here, such as sign-in notices.
+    if (!code) return console.log('Notion login: ignored an email without a login code')
     await env.NOTION_SESSION!.getByName('session').finish(code)
 }

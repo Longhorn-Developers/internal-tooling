@@ -10,10 +10,20 @@ export async function handleNotionEmail(message: ForwardableEmailMessage, env: E
     if (message.to.toLowerCase() !== env.NOTION_SERVICE_EMAIL.toLowerCase())
         return message.setReject('Unknown address')
 
-    const { html = '' } = await PostalMime.parse(message.raw)
-    const href = /href="(https:\/\/app\.notion\.com\/loginwithemail\?[^"]+)"/.exec(html)?.[1]
-    if (!href) return
-    const link = new URL(href.replaceAll('&amp;', '&').replaceAll('&#37;', '%'))
-    const [state, password] = ['state', 'password'].map((key) => link.searchParams.get(key) ?? '')
+    const { html = '', text = '' } = await PostalMime.parse(message.raw)
+    // Plain text has the link as-is; HTML encodes entities in it.
+    const found =
+        /https:\/\/[\w.-]*notion\.(?:com|so)\/loginwithemail\?[^\s"'<>]+/.exec(
+            `${text}\n${html}`,
+        )?.[0] ?? ''
+    const query = new URLSearchParams(
+        found
+            .split('?')[1]
+            ?.replaceAll('&amp;', '&')
+            .replace(/&#(\d+);/g, (_, code: string) => String.fromCharCode(Number(code))),
+    )
+    const [state, password] = [query.get('state'), query.get('password')]
+    if (!state || !password)
+        return console.error(`Dropped an email from ${message.from}: no Notion login link in it`)
     await env.NOTION_SESSION!.getByName('session').finish(state, password)
 }

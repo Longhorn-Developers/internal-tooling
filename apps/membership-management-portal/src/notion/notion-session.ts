@@ -66,14 +66,19 @@ export class NotionSession extends DurableObject {
             if (!(e instanceof ServiceError && !e.retryable)) throw e
             return console.error(`Notion login failed: ${e.message}`)
         }
-        const { userId } = await res.json<{ userId?: string }>()
-        const token = res.headers
-            .getSetCookie()
-            .map((cookie) => /^token_v2=([^;]+)/.exec(cookie)?.[1])
-            .find(Boolean)
+        const cookies = new Map(
+            res.headers.getSetCookie().map((cookie) => {
+                const [name, ...value] = cookie.split(';')[0].split('=')
+                return [name.trim(), value.join('=')]
+            }),
+        )
+        // The account comes back in the body, and in the notion_user_id cookie.
+        const body = await res.json<{ userId?: string }>().catch(() => ({ userId: undefined }))
+        const userId = body.userId ?? cookies.get('notion_user_id')
+        const token = cookies.get('token_v2')
         if (!token || userId !== this.env.NOTION_SERVICE_USER_ID)
             return console.error(
-                `Notion login failed: the link didn't sign in NOTION_SERVICE_USER_ID (got ${userId ?? 'no user'})`,
+                `Notion login failed: ${token ? 'got a session' : 'no session cookie'} for ${userId ?? 'no user'}, not NOTION_SERVICE_USER_ID (cookies: ${[...cookies.keys()].join(', ') || 'none'})`,
             )
         await this.ctx.storage.put<Stored>('session', {
             token,

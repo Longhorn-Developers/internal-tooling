@@ -388,9 +388,10 @@ web app uses, signed in as a service account. They're undocumented and can chang
 `NOTION_SERVICE_USER_ID`, `NOTION_SERVICE_EMAIL`; the exec teamspace is named `EXEC_TEAM_NAME`.
 
 - **Login:** the `NotionSession` Durable Object holds the session. Without one it emails
-  `NOTION_SERVICE_EMAIL` a login link; Email Routing hands that email to the worker's `email`
+  `NOTION_SERVICE_EMAIL` a login code; Email Routing hands that email to the worker's `email`
   handler, which finishes the login. An RPC waits up to a minute after the email was sent; until
-  then it reports `account_setup` (`NOTION_LOGGING_IN`). Sessions are renewed after 30 days.
+  then it reports `account_setup` (`NOTION_LOGGING_IN`). Sessions are renewed after 30 days. Each
+  step logs a `Notion login:` line (never the code or session).
 - **Who gets what:** each team has a teamspace with the team's name; every active member of the
   team (any vertical) is on it, leads as teamspace owners. Active execs are on the exec teamspace.
   Users are matched to Notion accounts by email. Anyone on neither is removed from the workspace.

@@ -209,9 +209,8 @@ mutations transactional or retries ambiguous writes automatically.
   `remove_{exec,leads}_repo`. If the org doesn't have the role at all, `org_role_missing` needs a
   person. The GitHub App needs permission to read and assign organization roles; without it the
   service reports `GITHUB_FORBIDDEN`.
-- `EXEC_TEAM_NAME` and `GITHUB_LEADS_TEAM` are team *names*: slugified to find the team, used
-  as-is to create it. `EXEC_TEAM_NAME` names the GitHub exec team, and no
-  D1 team may take either name.
+- `GITHUB_EXEC_TEAM` and `GITHUB_LEADS_TEAM` are team *names*: slugified to find the team, used
+  as-is to create it. No D1 team may take either name.
 - Org membership follows active technical assignments: active users with a technical assignment (and active execs) are in the
   org, nobody else. Joining a technical team invites them; leaving their last technical assignment, losing
   exec with no technical assignment, or being deactivated removes them (owners too). `onboardUser`
@@ -321,7 +320,7 @@ pnpm exec wrangler secret put GITHUB_WEBHOOK_SECRET
 For local testing, put the same values in `.dev.vars` (gitignored) with `GITHUB_ORG=LHD-Staging`
 to override the production org; the key can be quoted across lines or use `\n` escapes.
 
-`GITHUB_ORG`, `EXEC_TEAM_NAME` and `GITHUB_LEADS_TEAM` are vars set in the dashboard
+`GITHUB_ORG`, `GITHUB_EXEC_TEAM` and `GITHUB_LEADS_TEAM` are vars set in the dashboard
 (`keep_vars` keeps them on deploy), like the Discord ones below.
 
 
@@ -389,10 +388,13 @@ the Worker dashboard and shared `.dev.vars`:
 
 | Variable | Value |
 | --- | --- |
-| `NOTION_EXEC_GROUP_NAME` | `Executive Board` |
-| `NOTION_DESIGN_TEAM_NAME` | `Design Team` |
-| `NOTION_COMMUNICATIONS_TEAMSPACE_NAME` | `Communications` |
-| `NOTION_ADMINISTRATIVE_TEAMSPACE_NAME` | `Administrative` |
+| `NOTION_EXEC_GROUP` | `Executive Board` |
+| `NOTION_DESIGN_TEAM` | `Design Team` |
+| `NOTION_EXECUTIVE_TEAMSPACES` | `Communications, Administrative` |
+
+`NOTION_EXECUTIVE_TEAMSPACES` is a comma-separated list of one or more distinct teamspace names.
+Spaces around each name are ignored. These names are reserved, along with the exec and design
+names, when creating D1 teams.
 
 - **Login:** the `NotionSession` Durable Object holds the session. Without one it emails
   `NOTION_SERVICE_EMAIL` a login code; Email Routing hands that email to the worker's `email`
@@ -403,7 +405,7 @@ the Worker dashboard and shared `.dev.vars`:
   members join the group; leads own the group and are direct owners of the teamspace. The team
   group is a teamspace member and the Executive Board group is a teamspace owner. Design Team
   follows the same rules across design assignments on every team. Active execs are owners of the
-  Executive Board group, which also owns the closed Communications and Administrative teamspaces.
+  Executive Board group, which also owns the closed teamspaces listed in `NOTION_EXECUTIVE_TEAMSPACES`.
   Users are matched by email. Anyone outside the managed rosters is removed from the workspace,
   except the service account.
 - **Workspace roles:** execs are workspace owners; everyone else gets the plan's non-owner role

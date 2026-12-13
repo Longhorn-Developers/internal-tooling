@@ -5,7 +5,7 @@ import { DiscordService } from './discord/discord-service'
 import { GitHubService } from './github/github-service'
 import { handleGitHubWebhook } from './github/github-webhook'
 import { handleNotionEmail } from './notion/notion-email'
-import { NotionService } from './notion/notion-service'
+import { executiveTeamspaces, NotionService } from './notion/notion-service'
 import type {
     ExecRole,
     FailedServices,
@@ -48,7 +48,7 @@ export default {
 // The Worker: other Workers call these methods through the MembershipService RPC binding.
 // Each action updates D1 and then runs on every service; every RPC returns the changes the
 // services need and the names of those that didn't complete (see RPCResult).
-// GitHub App credentials are secrets (see README); GITHUB_ORG/GITHUB_LEADS_TEAM/EXEC_TEAM_NAME
+// GitHub App credentials are secrets (see README); GITHUB_ORG/GITHUB_LEADS_TEAM/GITHUB_EXEC_TEAM
 // are wrangler vars.
 export class MembershipService extends WorkerEntrypoint {
     // instance (so services) per RPC call
@@ -196,12 +196,11 @@ export class MembershipService extends WorkerEntrypoint {
             slugUnavailable(
                 slug,
                 [
-                    this.env.EXEC_TEAM_NAME,
+                    this.env.GITHUB_EXEC_TEAM,
                     this.env.GITHUB_LEADS_TEAM,
-                    this.env.NOTION_EXEC_GROUP_NAME,
-                    this.env.NOTION_DESIGN_TEAM_NAME,
-                    this.env.NOTION_COMMUNICATIONS_TEAMSPACE_NAME,
-                    this.env.NOTION_ADMINISTRATIVE_TEAMSPACE_NAME,
+                    this.env.NOTION_EXEC_GROUP,
+                    this.env.NOTION_DESIGN_TEAM,
+                    ...executiveTeamspaces(this.env),
                 ]
                     .filter(Boolean)
                     .map(teamSlugOf),

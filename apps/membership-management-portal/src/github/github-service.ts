@@ -918,7 +918,7 @@ export class GitHubService extends Service {
     }
 
     private get reservedTeams(): Record<ReservedTeamKey, ReservedTeam> {
-        const { EXEC_TEAM_NAME: exec, GITHUB_LEADS_TEAM: leads } = this.env
+        const { GITHUB_EXEC_TEAM: exec, GITHUB_LEADS_TEAM: leads } = this.env
         return {
             exec: { name: exec, slug: slugOf(exec), orgRole: 'all_repo_admin' },
             leads: { name: leads, slug: slugOf(leads), orgRole: 'all_repo_maintain' },

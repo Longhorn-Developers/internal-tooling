@@ -41,6 +41,10 @@ type Work = {
     memberId?: string
 }
 
+export function executiveTeamspaces(env: Pick<Cloudflare.Env, 'NOTION_EXECUTIVE_TEAMSPACES'>) {
+    return (env.NOTION_EXECUTIVE_TEAMSPACES ?? '').split(',').map((name) => name.trim())
+}
+
 /** D1 defines group memberships and direct teamspace ownership. Sync and actions use the same plan. */
 export class NotionService extends Service {
     readonly name = SERVICE
@@ -723,23 +727,16 @@ export class NotionService extends Service {
     }
 
     private get exec() {
-        return this.env.NOTION_EXEC_GROUP_NAME
+        return this.env.NOTION_EXEC_GROUP
     }
     private get design() {
-        return this.env.NOTION_DESIGN_TEAM_NAME
+        return this.env.NOTION_DESIGN_TEAM
     }
 
     private async model(): Promise<Model> {
         const { users, teams, assignments } = await (this.stateLoad ??= this.db.getState())
-        const communications = this.env.NOTION_COMMUNICATIONS_TEAMSPACE_NAME
-        const administrative = this.env.NOTION_ADMINISTRATIVE_TEAMSPACE_NAME
-        const names = [
-            this.exec,
-            this.design,
-            communications,
-            administrative,
-            ...teams.map(({ name }) => name),
-        ]
+        const closed = executiveTeamspaces(this.env)
+        const names = [this.exec, this.design, ...closed, ...teams.map(({ name }) => name)]
         if (
             names.some((name) => !name?.trim()) ||
             new Set(names.map((name) => lc(name.trim()))).size !== names.length
@@ -748,7 +745,7 @@ export class NotionService extends Service {
                 SERVICE,
                 'NOTION_FORBIDDEN',
                 false,
-                'Set distinct Notion names for Executive Board, Design Team, Communications, Administrative, and each D1 team',
+                'Set distinct, nonempty names for NOTION_EXEC_GROUP, NOTION_DESIGN_TEAM, each entry in NOTION_EXECUTIVE_TEAMSPACES, and each D1 team',
             )
 
         const byTeam = new Map(
@@ -782,8 +779,7 @@ export class NotionService extends Service {
                     group,
                     access: 'open',
                 })),
-                { name: communications, access: 'closed' },
-                { name: administrative, access: 'closed' },
+                ...closed.map((name): SpaceSpec => ({ name, access: 'closed' })),
             ],
         }
     }

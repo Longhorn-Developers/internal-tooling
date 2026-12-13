@@ -18,7 +18,8 @@
         "@octokit/plugin-rest-endpoint-methods": "^18.0.0",
         "@octokit/request-error": "^7.1.2",
         "discord-api-types": "^0.38.59",
-        "drizzle-orm": "^0.45.4"
+        "drizzle-orm": "^0.45.4",
+        "postal-mime": "^4.2.1"
     },
     "devDependencies": {
         "@types/node": "^26.6.5",

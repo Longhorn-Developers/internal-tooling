@@ -294,41 +294,46 @@ function outcomePanel() {
     )
     if (error) return el('section', {}, title, el('p', { class: 'bad' }, error))
 
-    const failedServices = Object.entries(result.failedServices ?? {})
+    const failedServices = result.failedServices ?? {}
+    const services = [...(result.completedServices ?? []), ...Object.keys(failedServices)]
     const failedChanges = result.failedChanges ?? []
     const rejected = result.rejected ?? []
-    const deferred = method === 'autoFix' ? (result.changes ?? []) : []
-    const nothing =
-        !failedServices.length && !failedChanges.length && !rejected.length && !deferred.length
+    // autoFix also returns blocking prerequisites (setup problems) here; the re-sync lists those.
+    const deferred = method === 'autoFix' ? (result.changes ?? []).filter((c) => c.fixable) : []
+    const reported = (name) => (result.changes ?? []).filter((c) => c.service === name)
+
+    // Every service either finished, or didn't: blocked by needed changes, or an error.
+    const status = (name) => {
+        const changes = reported(name)
+        const blocking = changes.filter((c) => c.blocking).length
+        if (!(name in failedServices))
+            return el(
+                'li',
+                { class: 'ok' },
+                el('code', {}, name),
+                ': finished',
+                changes.length > 0 && ` (${changes.length} follow-up change(s) reported)`,
+            )
+        const err = failedServices[name]
+        return el(
+            'li',
+            { class: 'bad' },
+            el('code', {}, name),
+            ": didn't finish: ",
+            err
+                ? `error ${err.code ?? err.name}: ${err.message}`
+                : blocking
+                  ? `blocked by ${blocking} needed change(s) (see Pending changes); nothing was changed`
+                  : 'some changes failed (see below)',
+        )
+    }
 
     return el(
         'section',
         {},
         title,
         result.userId && el('p', {}, 'Created user ', el('code', {}, result.userId)),
-        nothing &&
-            el('p', { class: 'ok' }, 'Completed. Everything reported is in Pending changes.'),
-        failedServices.length > 0 &&
-            el(
-                'div',
-                {},
-                el('h2', { class: 'bad' }, 'Services that did not complete'),
-                el(
-                    'ul',
-                    {},
-                    failedServices.map(([name, err]) =>
-                        el(
-                            'li',
-                            {},
-                            el('code', {}, name),
-                            ': ',
-                            err
-                                ? `${err.code ?? err.name}: ${err.message}`
-                                : 'blocked by a missing entity (see Pending changes)',
-                        ),
-                    ),
-                ),
-            ),
+        el('ul', {}, services.map(status)),
         failedChanges.length > 0 &&
             el(
                 'div',

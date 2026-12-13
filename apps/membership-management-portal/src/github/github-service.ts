@@ -1,7 +1,7 @@
 import type { Team, User } from '../db/access'
 import { teamSlugOf as slugOf, leadsSlugOf } from '../db/access'
 import type { Vertical } from '../db/schema'
-import { Service } from '../service'
+import { Service, ServiceError } from '../service'
 import type {
     ExecRole,
     FailedChange,
@@ -18,6 +18,7 @@ type ReservedTeamKey = 'exec' | 'leads'
 type Subject = 'team' | 'repo' | 'member' | 'other'
 type KindInfo = { subject: Subject; blocking?: true; manual?: true }
 const kinds = {
+    app_setup: { subject: 'other', blocking: true, manual: true },
     create_team: { subject: 'team', blocking: true },
     create_subteam: { subject: 'team', blocking: true },
     set_team_member: { subject: 'team' },
@@ -527,6 +528,18 @@ export class GitHubService extends Service {
         return { changes: [...changes.values()], failed }
     }
 
+    /** GitHub refusing the app (credentials, installation, permissions) before anything was written. */
+    override setupChange(error: unknown): NeededChange | undefined {
+        const refused = ['GITHUB_BAD_CREDENTIALS', 'GITHUB_FORBIDDEN', 'GITHUB_NOT_FOUND']
+        if (!(error instanceof ServiceError && refused.includes(error.code)) || this.gh.wrote)
+            return undefined
+        return this.change(
+            'app_setup',
+            error.code,
+            `GitHub refused the app (${error.message}); check the GitHub App's installation and permissions, and GITHUB_ORG/GITHUB_APP_* settings.`,
+        )
+    }
+
     // Reconciliation fixes
     override orderFixes(changes: NeededChange[]): NeededChange[] {
         return [...changes].sort((a, b) => fixPhase(a) - fixPhase(b))
@@ -905,7 +918,7 @@ export class GitHubService extends Service {
     }
 
     private get reservedTeams(): Record<ReservedTeamKey, ReservedTeam> {
-        const { GITHUB_EXEC_TEAM: exec, GITHUB_LEADS_TEAM: leads } = this.env
+        const { EXEC_TEAM_NAME: exec, GITHUB_LEADS_TEAM: leads } = this.env
         return {
             exec: { name: exec, slug: slugOf(exec), orgRole: 'all_repo_admin' },
             leads: { name: leads, slug: slugOf(leads), orgRole: 'all_repo_maintain' },

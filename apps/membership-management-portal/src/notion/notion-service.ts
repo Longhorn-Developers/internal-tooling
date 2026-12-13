@@ -1,34 +1,23 @@
 import type { MembershipState, Team, User } from '../db/access'
-import type { Vertical } from '../db/schema'
-import { Service } from '../service'
-import type {
-    ExecRole,
-    FailedChange,
-    FixServiceResult,
-    NeededChange,
-    ServiceResult,
-} from '../service'
-import { NotionWorkspace } from './notion-api'
-import type { Teamspace, TeamspaceRole } from './notion-api'
+import { Service, ServiceError } from '../service'
+import type { FailedChange, FixServiceResult, NeededChange, ServiceResult } from '../service'
+import { NotionWorkspace, SERVICE } from './notion-api'
+import type { Teamspace, TeamspaceRole, WorkspaceRole } from './notion-api'
 
-// Subject controls syncTeam/syncUser scope. Blocking and manual flags are fixed by kind.
-type Subject = 'team' | 'member' | 'other'
-type KindInfo = { subject: Subject; blocking?: true; manual?: true }
+// Blocking and manual flags are fixed by kind. A change without a teamId is about the exec
+// teamspace, or the workspace as a whole.
+type KindInfo = { blocking?: true; manual?: true }
 const kinds = {
-    create_teamspace: { subject: 'team', blocking: true },
-    restore_teamspace: { subject: 'team', blocking: true },
-    duplicate_teamspace: { subject: 'team', blocking: true, manual: true },
-    add_teamspace_member: { subject: 'team' },
-    set_teamspace_role: { subject: 'team' },
-    remove_teamspace_member: { subject: 'team' },
-    create_exec_teamspace: { subject: 'other', blocking: true },
-    restore_exec_teamspace: { subject: 'other', blocking: true },
-    duplicate_exec_teamspace: { subject: 'other', blocking: true, manual: true },
-    add_exec_member: { subject: 'member' },
-    remove_exec_member: { subject: 'member' },
-    remove_from_workspace: { subject: 'member' },
-    unknown_member: { subject: 'other', manual: true },
-    extra_teamspace: { subject: 'other', manual: true },
+    account_setup: { blocking: true, manual: true },
+    create_teamspace: { blocking: true },
+    restore_teamspace: { blocking: true },
+    duplicate_teamspace: { blocking: true, manual: true },
+    teamspace_conflict: { blocking: true, manual: true },
+    set_member: {},
+    remove_member: {},
+    remove_from_workspace: {},
+    set_workspace_role: {},
+    archive_teamspace: {},
 } satisfies Record<string, KindInfo>
 export type NotionChangeKind = keyof typeof kinds
 
@@ -37,14 +26,21 @@ const infoOf = (kind: string): KindInfo | undefined =>
 
 const lc = (value: string) => value.toLowerCase()
 
-type Ids = { teamId?: string; userId?: string }
-// D1 user ID -> the teamspace role they should have
-type Roster = Map<string, TeamspaceRole>
-// Where a teamspace stands: usable, or the change that would make it usable.
-type Resolved = { teamspace?: Teamspace; problem?: 'create' | 'restore' | 'duplicate' }
+// What the service account can't do until a person fixes its setup (or its login email arrives).
+const SETUP_CODES = new Set([
+    'NOTION_LOGGING_IN',
+    'NOTION_LOGIN_FAILED',
+    'NOTION_SESSION_EXPIRED',
+    'NOTION_FORBIDDEN',
+    'NOTION_UNKNOWN_PLAN',
+])
 
-// Fixes per autoFix call; the rest are returned to resubmit.
-const FIX_LIMIT = 25
+/** A teamspace D1 defines (a team's, or the exec one), and who belongs on it, by D1 user ID. */
+type Slot = {
+    name: string
+    teamId?: string
+    roster: Map<string, { user: User; role: TeamspaceRole }>
+}
 
 export class StaleNeededChangeError extends Error {
     constructor(public readonly change: NeededChange) {
@@ -60,50 +56,24 @@ const sameChange = (a: NeededChange, b: NeededChange) =>
     a.userId === b.userId
 
 /**
- * D1 defines access; Notion users are matched to D1 users by email and teamspaces to teams by
- * name. Every active member of a team (any vertical) is on its teamspace, leads as teamspace
- * owners; active execs are on the exec teamspace. Accounts D1 doesn't know are only reported:
- * removing someone from the workspace can lose their private pages.
- *
- * With NOTION_ADD_ONLY set, nothing is ever taken away: no removals, no demotions and no
- * archiving, in actions or in what syncs report. Use it to adopt a workspace whose members
- * D1 doesn't fully describe yet.
+ * D1 defines access; Notion users are matched to D1 users by email, and teamspaces to teams by
+ * name. Every active member of a team (any vertical) is on its teamspace, leads as owners; active
+ * execs are on the exec teamspace. Anyone in neither is removed from the workspace. Execs are
+ * workspace owners, everyone else the plan's non-owner role.
  */
 export class NotionService extends Service {
-    readonly name = 'notion'
+    readonly name = SERVICE
 
     private readonly ws = new NotionWorkspace(this.env)
 
     // Actions
 
-    async addUserToTeam(
-        user: User,
-        team: Team,
-        _vertical: Vertical,
-        _isLead: boolean,
-    ): Promise<ServiceResult> {
-        const { teamspace, needed } = await this.checkTeamspace(team.name, { teamId: team.id })
-        if (!teamspace) return { changes: needed, failed: true }
-
-        // D1 already has the new assignment; the role covers every vertical on the team.
-        const role = (await this.roster(team.id)).get(user.id) ?? 'member'
-        await this.setMember(teamspace, await this.ws.userIdFor(user.email), role)
-        return this.done([])
+    async addUserToTeam(user: User, team: Team): Promise<ServiceResult> {
+        return this.grant(user, (slot) => slot.teamId === team.id)
     }
 
     async removeUserFromTeam(user: User, team: Team): Promise<ServiceResult> {
-        if (this.addOnly) return this.done([])
-        const notionId = await this.ws.findUserId(user.email)
-        if (!notionId || notionId === this.actor) return this.done([])
-        if (!(await this.keepsAccess(user))) {
-            await this.ws.removeFromWorkspace(notionId)
-            return this.done([])
-        }
-
-        for (const teamspace of await this.ws.teamspacesNamed(team.name)) {
-            await this.ws.removeTeamspaceMember(teamspace.id, notionId)
-        }
-        return this.done([])
+        return this.revoke(user, team.name)
     }
 
     /** Notion access comes with a team or exec role, so a new user gets nothing yet. */
@@ -112,106 +82,173 @@ export class NotionService extends Service {
     }
 
     async deactivateUser(user: User): Promise<ServiceResult> {
-        if (this.addOnly) return this.done([])
-        const notionId = await this.ws.findUserId(user.email)
-        if (notionId && notionId !== this.actor) await this.ws.removeFromWorkspace(notionId)
-        return this.done([])
+        return this.revoke(user)
     }
 
     async updateUser(before: User, after: User): Promise<ServiceResult> {
         if (lc(before.email) === lc(after.email)) return this.done([])
-
-        const oldId = this.addOnly ? null : await this.ws.findUserId(before.email)
-        if (oldId && oldId !== this.actor) await this.ws.removeFromWorkspace(oldId)
-        return this.setupUser(after)
+        return this.grant(after, () => true, before)
     }
 
-    /** Every exec role gets the same Notion access, so the previous role doesn't matter. */
-    async makeExec(
-        user: User,
-        _execRole: ExecRole,
-        _previousRole?: ExecRole,
-    ): Promise<ServiceResult> {
-        const { teamspace, needed } = await this.checkTeamspace(this.execName, {}, 'exec')
-        if (!teamspace) return { changes: needed, failed: true }
-
-        await this.setMember(teamspace, await this.ws.userIdFor(user.email), 'member')
-        return this.done([])
+    /** Every exec role gets the same Notion access. */
+    async makeExec(user: User): Promise<ServiceResult> {
+        return this.grant(user, (slot) => !slot.teamId)
     }
 
-    async removeExec(user: User, _execRole: ExecRole): Promise<ServiceResult> {
-        if (this.addOnly) return this.done([])
-        const notionId = await this.ws.findUserId(user.email)
-        if (!notionId || notionId === this.actor) return this.done([])
-        if (!(await this.keepsAccess(user))) {
-            await this.ws.removeFromWorkspace(notionId)
-            return this.done([])
-        }
-
-        for (const teamspace of await this.ws.teamspacesNamed(this.execName)) {
-            await this.ws.removeTeamspaceMember(teamspace.id, notionId)
-        }
-        return this.done([])
+    /** Off the exec teamspace, and no longer a workspace owner. */
+    async removeExec(user: User): Promise<ServiceResult> {
+        return this.revoke(user, this.env.EXEC_TEAM_NAME, true)
     }
 
+    /** Never adopts a teamspace from elsewhere, or an archived one: its members and pages come with it. */
     async createTeam(team: Team): Promise<ServiceResult> {
-        const { needed } = await this.ensureTeamspace(team.name, { teamId: team.id })
-        return needed.length ? { changes: needed, failed: true } : this.done([])
-    }
-
-    /** Archives the teamspace; Notion has no permanent delete. Members stay in the workspace. */
-    async deleteTeam(team: Team): Promise<ServiceResult> {
-        if (this.addOnly) return this.done([])
-        const active = (await this.ws.teamspacesNamed(team.name)).filter((t) => !t.archived)
-        if (active.length > 1) {
+        if ((await this.ws.teamspacesNamed(team.name)).length) {
+            const reason = `A Notion teamspace named ${team.name} already exists (maybe archived); rename or archive it, or rename the team`
             return {
                 changes: [
-                    this.change(
-                        'duplicate_teamspace',
-                        team.name,
-                        `Several active teamspaces are named ${team.name}; archive the right one by hand`,
-                        { teamId: team.id },
-                    ),
+                    this.change('teamspace_conflict', team.name, reason, { teamId: team.id }),
                 ],
                 failed: true,
             }
         }
-        if (active[0]) await this.ws.archiveTeamspace(active[0].id)
+        await this.ws.createTeamspace(team.name)
         return this.done([])
     }
 
+    /** Archives the teamspace (Notion has no permanent delete); members left with no access leave the workspace. */
+    async deleteTeam(team: Team): Promise<ServiceResult> {
+        const people = await this.people()
+        const teamspaces = (await this.ws.teamspacesNamed(team.name)).filter((t) => !t.archived)
+        const leaving = new Set<string>()
+        for (const { id } of teamspaces)
+            for (const notionId of (await this.ws.teamspaceMembers(id)).keys()) {
+                const user = people.get(notionId)
+                if (user && notionId !== this.ws.actor && !(await this.keepsAccess(user)))
+                    leaving.add(notionId)
+            }
+        for (const { id } of teamspaces) await this.ws.setArchived(id, true)
+        for (const notionId of leaving) await this.ws.removeFromWorkspace(notionId)
+        return this.done([])
+    }
+
+    // Syncs
+
     async syncTeam(team: Team): Promise<ServiceResult> {
-        return this.done(
-            (await this.audit()).filter(
-                (change) => change.teamId === team.id && infoOf(change.kind)?.subject === 'team',
-            ),
-        )
+        return this.done((await this.audit()).filter((change) => change.teamId === team.id))
     }
 
     async syncUser(user: User): Promise<ServiceResult> {
-        return this.done((await this.audit()).filter((change) => change.userId === user.id))
+        const names = new Set(
+            (await this.slots()).filter((s) => s.roster.has(user.id)).map((s) => lc(s.name)),
+        )
+        return this.done(
+            (await this.audit()).filter(
+                (c) =>
+                    c.userId === user.id ||
+                    (c.kind.endsWith('_teamspace') && names.has(lc(c.target))),
+            ),
+        )
     }
 
     async syncService(): Promise<ServiceResult> {
         return this.done(await this.audit())
     }
 
-    /** Teamspaces before memberships, so index.ts's limit never defers a teamspace behind its members. */
+    /** Everything that differs from D1. Changes nothing. */
+    private async audit(): Promise<NeededChange[]> {
+        const people = await this.people()
+        const members = await this.ws.members()
+        const stray = (
+            kind: NotionChangeKind,
+            notionId: string,
+            where: string,
+            teamId?: string,
+        ) => {
+            const user = people.get(notionId)
+            const label = user?.email ?? members.get(notionId)?.emails[0] ?? notionId
+            const reason = `${label} is in ${where} but should not be${user ? '' : ' (not in database)'}`
+            return this.change(kind, notionId, reason, { teamId, userId: user?.id })
+        }
+
+        const needed: NeededChange[] = []
+        const slots = await this.slots()
+        for (const slot of slots) {
+            const { name, teamId, roster } = slot
+            const teamspace = await this.resolve(slot)
+            if ('kind' in teamspace) {
+                needed.push(teamspace)
+                continue
+            }
+            const current = await this.ws.teamspaceMembers(teamspace.id)
+            for (const { user, role } of roster.values()) {
+                const has = current.get((await this.ws.memberId(user.email)) ?? '')
+                if (has === role) continue
+                const reason = has
+                    ? `${user.email} should be a teamspace ${role} of ${name}`
+                    : `${user.email} should be in ${name}`
+                needed.push(
+                    this.change('set_member', user.email, reason, { teamId, userId: user.id }),
+                )
+            }
+            for (const id of current.keys()) {
+                const user = people.get(id)
+                if (id !== this.ws.actor && !(user && roster.has(user.id)))
+                    needed.push(stray('remove_member', id, name, teamId))
+            }
+        }
+
+        for (const [id, { role }] of members) {
+            const user = people.get(id)
+            if (id === this.ws.actor) continue
+            if (!(user && (await this.keepsAccess(user)))) {
+                needed.push(stray('remove_from_workspace', id, 'the Notion workspace'))
+                continue
+            }
+            const wanted = await this.roleOf(user)
+            if (role !== wanted)
+                needed.push(
+                    this.change(
+                        'set_workspace_role',
+                        user.email,
+                        `${user.email} should be a workspace ${wanted}, not ${role}`,
+                        { userId: user.id },
+                    ),
+                )
+        }
+
+        const names = new Set(slots.map((slot) => lc(slot.name)))
+        for (const { id, name, archived, isDefault } of (await this.ws.teamspaces()).values()) {
+            if (!archived && !isDefault && !names.has(lc(name)))
+                needed.push(
+                    this.change('archive_teamspace', id, `${name} has no team in the database`),
+                )
+        }
+        return needed
+    }
+
+    override setupChange(error: unknown): NeededChange | undefined {
+        if (!(error instanceof ServiceError && SETUP_CODES.has(error.code)) || this.ws.wrote)
+            return undefined
+        return this.change('account_setup', error.code, error.message)
+    }
+
+    // Fixes
+
+    /** Teamspaces before their members. */
     override orderFixes(changes: NeededChange[]): NeededChange[] {
-        const first = ({ kind }: NeededChange) => (/^(create|restore)_/.test(kind) ? 0 : 1)
-        return [...changes].sort((a, b) => first(a) - first(b))
+        const phase = ({ kind }: NeededChange) => (kind.endsWith('_teamspace') ? 0 : 1)
+        return [...changes].sort((a, b) => phase(a) - phase(b))
     }
 
     async autoFix(changes: NeededChange[]): Promise<FixServiceResult> {
         const failedChanges: FailedChange[] = []
-        const deferred: NeededChange[] = []
         const rejected = changes.filter((change) => {
             const info = infoOf(change.kind)
             return change.service !== this.name || !info || info.manual
         })
         const eligible = changes.filter((change) => !rejected.includes(change))
         const finish = (): FixServiceResult => ({
-            changes: deferred,
+            changes: [],
             failed: failedChanges.length > 0,
             failedChanges,
             rejected,
@@ -229,10 +266,7 @@ export class NotionService extends Service {
             return needed
         })
 
-        // Teamspaces first, since memberships need them.
-        const ordered = this.orderFixes(valid)
-        deferred.push(...ordered.slice(FIX_LIMIT))
-        for (const change of ordered.slice(0, FIX_LIMIT)) {
+        for (const change of this.orderFixes(valid)) {
             await this.fix(change).catch((error) =>
                 failedChanges.push({
                     change,
@@ -243,330 +277,185 @@ export class NotionService extends Service {
         return finish()
     }
 
-    // Audit
-
-    /** Everything that differs from D1. Changes nothing. */
-    private async audit(): Promise<NeededChange[]> {
-        const needed: NeededChange[] = []
-        const { users, teams } = await this.state()
-        const byEmail = new Map(users.map((user) => [lc(user.email), user]))
-
-        const owned = new Set([lc(this.execName)])
-        for (const team of teams) {
-            owned.add(lc(team.name))
-            const ids = { teamId: team.id }
-            const { teamspace, needed: setup } = await this.checkTeamspace(team.name, ids)
-            needed.push(...setup)
-            if (teamspace) {
-                needed.push(
-                    ...(await this.checkMembers(teamspace, await this.roster(team.id), byEmail, {
-                        add: 'add_teamspace_member',
-                        role: 'set_teamspace_role',
-                        remove: 'remove_teamspace_member',
-                        ids,
-                    })),
-                )
-            }
-        }
-
-        const exec = await this.checkTeamspace(this.execName, {}, 'exec')
-        needed.push(...exec.needed)
-        if (exec.teamspace) {
-            const execs: Roster = new Map(
-                users
-                    .filter((user) => user.status === 'active' && user.execRole)
-                    .map((user) => [user.id, 'member']),
-            )
-            needed.push(
-                ...(await this.checkMembers(exec.teamspace, execs, byEmail, {
-                    add: 'add_exec_member',
-                    role: 'add_exec_member',
-                    remove: 'remove_exec_member',
-                })),
-            )
-        }
-
-        for (const member of await this.ws.workspaceMembers()) {
-            if (member.userId === this.actor) continue
-            const user = member.emails.map((email) => byEmail.get(lc(email))).find(Boolean)
-            const label = member.emails[0] || member.userId
-            if (!user) {
-                needed.push(
-                    this.change(
-                        'unknown_member',
-                        label,
-                        `${label} is in the Notion workspace but not in the database`,
-                    ),
-                )
-            } else if (!this.addOnly && !(await this.keepsAccess(user))) {
-                needed.push(
-                    this.change(
-                        'remove_from_workspace',
-                        label,
-                        `${label} is in the Notion workspace without a team or exec role`,
-                        { userId: user.id },
-                    ),
-                )
-            }
-        }
-
-        for (const teamspace of await this.ws.teamspaces()) {
-            if (teamspace.archived || teamspace.isDefault || owned.has(lc(teamspace.name))) continue
-            needed.push(
-                this.change(
-                    'extra_teamspace',
-                    teamspace.name,
-                    `${teamspace.name} has no team in the database; archive it or add the team`,
-                ),
-            )
-        }
-
-        return needed.filter(
-            (change, i) => needed.findIndex((other) => sameChange(change, other)) === i,
-        )
-    }
-
-    private async checkMembers(
-        teamspace: Teamspace,
-        roster: Roster,
-        byEmail: Map<string, User>,
-        kind: {
-            add: NotionChangeKind
-            role: NotionChangeKind
-            remove: NotionChangeKind
-            ids?: Ids
-        },
-    ): Promise<NeededChange[]> {
-        const { users } = await this.state()
-        const usersById = new Map(users.map((user) => [user.id, user]))
-        const members = await this.ws.teamspaceMembers(teamspace.id)
-        const needed: NeededChange[] = []
-        const wanted = new Set<string>() // Notion user IDs that belong
-
-        for (const [userId, role] of roster) {
-            const user = usersById.get(userId)
-            if (!user) continue
-            const notionId = await this.ws.findUserId(user.email)
-            if (notionId) wanted.add(notionId)
-            const current = notionId ? members.get(notionId) : undefined
-            if (current === role || (this.addOnly && current === 'owner')) continue
-            needed.push(
-                this.change(
-                    current ? kind.role : kind.add,
-                    user.email,
-                    current
-                        ? `${user.email} should be a teamspace ${role} of ${teamspace.name}`
-                        : `${user.email} should be in ${teamspace.name}`,
-                    { ...kind.ids, userId },
-                ),
-            )
-        }
-
-        const emails = new Map(
-            (await this.ws.workspaceMembers()).map((member) => [member.userId, member.emails[0]]),
-        )
-        for (const notionId of this.addOnly ? [] : members.keys()) {
-            if (notionId === this.actor || wanted.has(notionId)) continue
-            const email = emails.get(notionId)
-            const user = email ? byEmail.get(lc(email)) : undefined
-            needed.push(
-                this.change(
-                    kind.remove,
-                    email ?? notionId,
-                    `${email ?? notionId} is in ${teamspace.name} but should not be${user ? '' : ' (not in database)'}`,
-                    { ...kind.ids, userId: user?.id },
-                ),
-            )
-        }
-        return needed
-    }
-
-    /** Whether a teamspace with this name can be used, and the change it needs if not. */
-    private async checkTeamspace(
-        name: string,
-        ids: Ids,
-        prefix: '' | 'exec' = '',
-    ): Promise<{ teamspace?: Teamspace; needed: NeededChange[] }> {
-        const { teamspace, problem } = await this.resolve(name)
-        if (teamspace) return { teamspace, needed: [] }
-
-        const kind = {
-            create: prefix ? 'create_exec_teamspace' : 'create_teamspace',
-            restore: prefix ? 'restore_exec_teamspace' : 'restore_teamspace',
-            duplicate: prefix ? 'duplicate_exec_teamspace' : 'duplicate_teamspace',
-        } satisfies Record<string, NotionChangeKind>
-        const reason = {
-            create: `${name} has no Notion teamspace`,
-            restore: `${name}'s Notion teamspace is archived`,
-            duplicate: `Several active Notion teamspaces are named ${name}; archive or rename the extras`,
-        }
-        const key = problem ?? 'create'
-        return { needed: [this.change(kind[key], name, reason[key], ids)] }
-    }
-
-    private async resolve(name: string): Promise<Resolved> {
-        const matches = await this.ws.teamspacesNamed(name)
-        const active = matches.filter((t) => !t.archived)
-        if (active.length === 1) return { teamspace: active[0] }
-        if (active.length > 1) return { problem: 'duplicate' }
-        return { problem: matches.length ? 'restore' : 'create' }
-    }
-
-    /** Creates or restores the teamspace; reports duplicates instead of guessing. */
-    private async ensureTeamspace(
-        name: string,
-        ids: Ids,
-        prefix: '' | 'exec' = '',
-    ): Promise<{ teamspace?: Teamspace; needed: NeededChange[] }> {
-        const { teamspace, problem } = await this.resolve(name)
-        if (teamspace) return { teamspace, needed: [] }
-        if (problem === 'duplicate') return this.checkTeamspace(name, ids, prefix)
-
-        if (problem === 'restore') {
-            const archived = (await this.ws.teamspacesNamed(name)).find((t) => t.archived)!
-            await this.ws.restoreTeamspace(archived.id)
-            return { teamspace: archived, needed: [] }
-        }
-        return { teamspace: await this.ws.createTeamspace(name, 'closed'), needed: [] }
-    }
-
-    // Fixes
-
     private async fix(change: NeededChange): Promise<void> {
-        const { kind, target } = change
-        const user = () => this.db.getUser(required(change.userId, change))
-        const team = () => this.db.getTeam(required(change.teamId, change))
-        const usable = async (name: string) => {
-            const { teamspace } = await this.resolve(name)
-            if (!teamspace) throw new StaleNeededChangeError(change)
-            return teamspace
+        const slot = async () => {
+            const found = (await this.slots()).find((s) => s.teamId === change.teamId)
+            if (!found) throw new StaleNeededChangeError(change)
+            return found
+        }
+        const teamspace = async () => {
+            const found = await this.resolve(await slot())
+            if ('kind' in found) throw new StaleNeededChangeError(change)
+            return found
         }
 
-        switch (kind) {
+        switch (change.kind) {
             case 'create_teamspace':
             case 'restore_teamspace': {
-                const { needed } = await this.ensureTeamspace((await team()).name, {
-                    teamId: change.teamId,
-                })
-                if (needed.length) throw new Error(needed[0].reason)
+                const blocked = await this.ensure(await slot())
+                if (blocked) throw new Error(blocked.reason)
                 return
             }
-            case 'create_exec_teamspace':
-            case 'restore_exec_teamspace': {
-                const { needed } = await this.ensureTeamspace(this.execName, {}, 'exec')
-                if (needed.length) throw new Error(needed[0].reason)
+            case 'set_member': {
+                const member = (await slot()).roster.get(change.userId ?? '')
+                if (!member) throw new StaleNeededChangeError(change)
+                const { failed } = await this.grant(member.user, (s) => s.teamId === change.teamId)
+                if (failed) throw new StaleNeededChangeError(change)
                 return
             }
-            case 'add_teamspace_member':
-            case 'set_teamspace_role': {
-                const { id, name } = await team()
-                const member = await user()
-                const role = (await this.roster(id)).get(member.id)
-                if (!role) throw new StaleNeededChangeError(change)
-                return this.ws.setTeamspaceMember(
-                    (await usable(name)).id,
-                    await this.ws.userIdFor(member.email),
-                    role,
-                )
+            case 'remove_member':
+                return this.ws.removeTeamspaceMember((await teamspace()).id, change.target)
+            case 'remove_from_workspace':
+                return this.ws.removeFromWorkspace(change.target)
+            case 'set_workspace_role': {
+                const notionId = await this.ws.memberId(change.target)
+                const user = notionId && (await this.people()).get(notionId)
+                if (!user) throw new StaleNeededChangeError(change)
+                return this.ws.setWorkspaceRole(notionId, await this.roleOf(user))
             }
-            case 'add_exec_member':
-                return this.ws.setTeamspaceMember(
-                    (await usable(this.execName)).id,
-                    await this.ws.userIdFor((await user()).email),
-                    'member',
-                )
-            case 'remove_teamspace_member':
-            case 'remove_exec_member': {
-                const name = kind === 'remove_exec_member' ? this.execName : (await team()).name
-                const notionId = await this.ws.findUserId(target)
-                if (!notionId || notionId === this.actor) return
-                return this.ws.removeTeamspaceMember((await usable(name)).id, notionId)
-            }
-            case 'remove_from_workspace': {
-                const notionId = await this.ws.findUserId(target)
-                if (!notionId || notionId === this.actor) return
-                return this.ws.removeFromWorkspace(notionId)
-            }
+            case 'archive_teamspace':
+                return this.ws.setArchived(change.target, true)
             default:
-                throw new Error(`${kind} can't be fixed automatically`)
+                throw new Error(`${change.kind} can't be fixed automatically`)
         }
     }
 
     // Helpers
 
-    private async setupUser(user: User): Promise<ServiceResult> {
-        if (!(await this.keepsAccess(user))) return this.done([])
+    /**
+     * Puts the user on every slot `on` picks that they belong on, after checking each teamspace
+     * exists. With `previous`, their old account then leaves the workspace. Everything is read
+     * before the first write.
+     */
+    private async grant(user: User, on: (slot: Slot) => boolean, previous?: User) {
+        const resolved: { slot: Slot; teamspace: Teamspace }[] = []
+        const blocked: NeededChange[] = []
+        for (const slot of (await this.slots()).filter((s) => on(s) && s.roster.has(user.id))) {
+            const teamspace = await this.resolve(slot)
+            if ('kind' in teamspace) blocked.push(teamspace)
+            else resolved.push({ slot, teamspace })
+        }
+        if (blocked.length) return { changes: blocked, failed: true }
 
-        const { teams, assignments } = await this.state()
-        const changes: NeededChange[] = []
-        let failed = false
-        const add = (result: ServiceResult) => {
-            failed ||= result.failed
-            changes.push(...result.changes)
-        }
-        // One call per team: addUserToTeam reads every vertical's role from D1 itself.
-        const assigned = new Map(
-            assignments.filter((a) => a.userId === user.id).map((a) => [a.teamId, a]),
-        )
-        for (const team of teams) {
-            const assignment = assigned.get(team.id)
-            if (assignment) {
-                add(await this.addUserToTeam(user, team, assignment.vertical, assignment.isLead))
-            }
-        }
-        if (user.execRole) add(await this.makeExec(user, user.execRole))
-        return { changes, failed }
+        // A new member gets their role, and an exec is made owner; anyone else keeps theirs
+        // (syncs report a wrong one).
+        const joining = resolved.length > 0 && !(await this.ws.memberId(user.email))
+        const role = joining || user.execRole ? await this.roleOf(user) : undefined
+        const oldId = previous && (await this.ws.memberId(previous.email))
+        for (const { teamspace } of resolved) await this.ws.teamspaceMembers(teamspace.id)
+
+        const notionId = resolved.length ? await this.ws.userIdFor(user.email) : undefined
+        for (const { slot, teamspace } of resolved)
+            await this.ws.setTeamspaceMember(
+                teamspace.id,
+                notionId!,
+                slot.roster.get(user.id)!.role,
+            )
+        if (notionId && role && notionId !== this.ws.actor)
+            await this.ws.setWorkspaceRole(notionId, role)
+        if (oldId && oldId !== notionId && oldId !== this.ws.actor)
+            await this.ws.removeFromWorkspace(oldId)
+        return this.done([])
     }
 
-    /** Active users on the team (any vertical) and their teamspace role: leads are owners. */
-    private async roster(teamId: string): Promise<Roster> {
-        const { users, assignments } = await this.state()
-        const active = new Set(users.filter((u) => u.status === 'active').map((u) => u.id))
-        const roster: Roster = new Map()
-        for (const { userId, teamId: assigned, isLead } of assignments) {
-            if (assigned !== teamId || !active.has(userId)) continue
-            if (isLead) roster.set(userId, 'owner')
-            else if (!roster.has(userId)) roster.set(userId, 'member')
+    /**
+     * Takes the user off the named teamspace (and with `demote`, down to the non-owner role), or
+     * out of the workspace once they have no access. Everything is read before the first write.
+     */
+    private async revoke(user: User, name?: string, demote = false) {
+        const notionId = await this.ws.memberId(user.email)
+        if (!notionId || notionId === this.ws.actor) return this.done([])
+        if (!(await this.keepsAccess(user))) {
+            await this.ws.removeFromWorkspace(notionId)
+            return this.done([])
         }
-        return roster
+        const role = demote ? await this.roleOf(user) : undefined
+        const named = name ? await this.ws.teamspacesNamed(name) : []
+        const teamspaces = named.filter((t) => !t.archived)
+        for (const { id } of teamspaces) await this.ws.teamspaceMembers(id)
+
+        for (const { id } of teamspaces) await this.ws.removeTeamspaceMember(id, notionId)
+        if (role) await this.ws.setWorkspaceRole(notionId, role)
+        return this.done([])
     }
 
-    private async keepsAccess({ id, status, execRole }: User): Promise<boolean> {
-        if (status !== 'active') return false
-        return execRole != null || (await this.state()).assignments.some((a) => a.userId === id)
+    /** Active execs own the workspace, like GitHub org owners; everyone else gets the plan's other role. */
+    private async roleOf(user: User): Promise<WorkspaceRole> {
+        return user.status === 'active' && user.execRole ? 'owner' : this.ws.nonOwnerRole()
+    }
+
+    /** The slot's one active teamspace, or the change that would give it one. */
+    private async resolve({ name, teamId }: Slot): Promise<Teamspace | NeededChange> {
+        const named = await this.ws.teamspacesNamed(name)
+        const active = named.filter((t) => !t.archived)
+        if (active.length === 1) return active[0]
+        // Several (even all archived) are ambiguous: a person picks the one to keep.
+        if (named.length > 1)
+            return this.change(
+                'duplicate_teamspace',
+                name,
+                `Several Notion teamspaces are named ${name}; archive or rename the extras`,
+                { teamId },
+            )
+        return named.length
+            ? this.change('restore_teamspace', name, `${name}'s Notion teamspace is archived`, {
+                  teamId,
+              })
+            : this.change('create_teamspace', name, `${name} has no Notion teamspace`, { teamId })
+    }
+
+    /** Creates or restores the slot's teamspace; returns the change if a person has to pick one. */
+    private async ensure(slot: Slot): Promise<NeededChange | undefined> {
+        const found = await this.resolve(slot)
+        if (!('kind' in found)) return undefined
+        if (found.kind === 'duplicate_teamspace') return found
+        if (found.kind === 'create_teamspace') await this.ws.createTeamspace(slot.name)
+        else await this.ws.setArchived((await this.ws.teamspacesNamed(slot.name))[0].id, false)
+        return undefined
+    }
+
+    /** Every team's slot (leads as owners, everyone else on the team as members), then exec's. */
+    private async slots(): Promise<Slot[]> {
+        const { users, teams, assignments } = await this.state()
+        const active = new Map(users.filter((u) => u.status === 'active').map((u) => [u.id, u]))
+        const slots: Slot[] = teams.map(({ name, id }) => ({ name, teamId: id, roster: new Map() }))
+        for (const { userId, teamId, isLead } of assignments) {
+            const user = active.get(userId)
+            const roster = slots.find((slot) => slot.teamId === teamId)?.roster
+            if (user && roster && (isLead || !roster.has(userId)))
+                roster.set(userId, { user, role: isLead ? 'owner' : 'member' })
+        }
+        const execs = [...active.values()].filter((user) => user.execRole)
+        slots.push({
+            name: this.env.EXEC_TEAM_NAME,
+            roster: new Map(execs.map((user) => [user.id, { user, role: 'member' }])),
+        })
+        return slots
+    }
+
+    private async keepsAccess(user: User): Promise<boolean> {
+        return (await this.slots()).some((slot) => slot.roster.has(user.id))
+    }
+
+    /** Workspace members who are D1 users, by Notion user ID. */
+    private async people(): Promise<Map<string, User>> {
+        const { users } = await this.state()
+        const people = new Map<string, User>()
+        for (const [id, { emails }] of await this.ws.members()) {
+            const user = users.find((u) => emails.includes(lc(u.email)))
+            if (user) people.set(id, user)
+        }
+        return people
     }
 
     // D1 is read once per RPC; autoFix clears it before validating.
     private stateLoad?: Promise<MembershipState>
 
     private state(): Promise<MembershipState> {
-        this.stateLoad ??= this.db.getState().catch((error) => {
+        return (this.stateLoad ??= this.db.getState().catch((error) => {
             this.stateLoad = undefined
             throw error
-        })
-        return this.stateLoad
-    }
-
-    private get actor() {
-        return this.env.NOTION_USER_ID
-    }
-
-    private get execName() {
-        return this.env.NOTION_EXEC_TEAMSPACE || 'Exec'
-    }
-
-    private get addOnly() {
-        return /^(1|true|yes)$/i.test(this.env.NOTION_ADD_ONLY ?? '')
-    }
-
-    /** Sets a teamspace role; in add-only mode an existing owner is never demoted. */
-    private async setMember(teamspace: Teamspace, notionId: string, role: TeamspaceRole) {
-        if (
-            this.addOnly &&
-            (await this.ws.teamspaceMembers(teamspace.id)).get(notionId) === 'owner'
-        )
-            return
-        await this.ws.setTeamspaceMember(teamspace.id, notionId, role)
+        }))
     }
 
     private done(changes: NeededChange[]): ServiceResult {
@@ -577,7 +466,7 @@ export class NotionService extends Service {
         kind: NotionChangeKind,
         target: string,
         reason: string,
-        ids: Ids = {},
+        ids: { teamId?: string; userId?: string } = {},
     ): NeededChange {
         const info: KindInfo = kinds[kind]
         return {
@@ -590,10 +479,4 @@ export class NotionService extends Service {
             blocking: !!info.blocking,
         }
     }
-}
-
-function required<T>(value: T | undefined, change: NeededChange): T {
-    if (value === undefined)
-        throw new Error(`${change.kind} change for ${change.target} is missing an ID`)
-    return value
 }

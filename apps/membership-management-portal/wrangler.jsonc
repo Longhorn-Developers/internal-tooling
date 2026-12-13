@@ -25,6 +25,11 @@
 			"remote": true // unless running with --local! this is okay because dev uses preview_database_id
 		}
 	],
+	// The Notion service account's session (see src/notion/notion-session.ts)
+	"durable_objects": {
+		"bindings": [{ "name": "NOTION_SESSION", "class_name": "NotionSession" }]
+	},
+	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["NotionSession"] }],
 	"previews": {
 		"d1_databases": [
 			{
@@ -36,7 +41,7 @@
 		]
 	},
 	// `pnpm staging` runs the test UI locally with `-e staging`: bindings aren't inherited, so it
-	// has no D1 binding (the test UI supplies the shared staging database itself). Never deploy it.
+	// has no D1 or Notion session binding (the test UI uses the deployed staging ones). Never deploy it.
 	"env": {
 		"staging": {}
 	}

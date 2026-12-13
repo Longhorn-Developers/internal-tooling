@@ -39,8 +39,12 @@ export type FixServiceResult = ServiceResult & {
 /** Services that didn't complete, by name. The error is there if the service threw one. */
 export type FailedServices = { [service: string]: Error | undefined }
 
-/** What every RPC returns: every service's changes, and the services that didn't complete. */
-export type RPCResult = { changes?: NeededChange[]; failedServices: FailedServices }
+/** What every RPC returns: every service's changes, and which services completed and which didn't. */
+export type RPCResult = {
+    changes?: NeededChange[]
+    completedServices: string[]
+    failedServices: FailedServices
+}
 
 export type FixResult = RPCResult & { failedChanges: FailedChange[]; rejected: NeededChange[] }
 
@@ -66,7 +70,9 @@ export class ServiceError extends Error {
  *   nothing and return it as a blocking change with `failed: true`. Entities that exist but
  *   aren't set up right may be non-blocking drift; access/privacy problems must block.
  * - Syncs only report what differs from D1 (`failed` stays false); autoFix makes the changes.
- * - Removals are best-effort: anything already gone is skipped.
+ * - Removals are best-effort: only "already gone" counts as done; other failures still fail.
+ * - Setup problems (credentials, permissions, the account's access) block like a missing entity:
+ *   index.ts turns an error `setupChange` recognizes into that change.
  * - Failed API calls throw ServiceError. External writes cannot be rolled back atomically;
  *   sync current state to recover after a runtime failure.
  */
@@ -119,6 +125,14 @@ export abstract class Service {
 
     /** Bounded fixes; failures and deferred work returned. */
     abstract autoFix(changes: NeededChange[]): Promise<FixServiceResult>
+
+    /**
+     * The blocking, manual change an error stands for if it's a setup problem the service hit
+     * before writing anything in this RPC; otherwise undefined, and the error stands.
+     */
+    setupChange(_error: unknown): NeededChange | undefined {
+        return undefined
+    }
 
     /** Put selected prerequisites before their dependants, before index.ts splits the batch. */
     orderFixes(changes: NeededChange[]): NeededChange[] {

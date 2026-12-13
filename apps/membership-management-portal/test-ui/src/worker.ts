@@ -1,18 +1,25 @@
 import { MembershipService as PortalService } from '../../src/index'
 import { handleGitHubWebhook } from '../../src/github/github-webhook'
+import { handleNotionEmail } from '../../src/notion/notion-email'
 import { remoteD1 } from './remote-d1'
+import { handleNotionSession, remoteNotionSession } from './remote-notion'
 import { handleSql } from './sql-api'
+
+export { NotionSession } from '../../src/notion/notion-session'
+
 /**
- * The portal as the test UI runs it. The deployed worker has the staging D1 binding. The local
- * `staging` env has none, so the portal's `membership_db` becomes a shim that sends its SQL to the
- * deployed worker's /api/sql, and the portal code runs unchanged. Exported under the portal's own
- * name so ctx.exports (a loopback service binding, with real RPC) finds it.
+ * The portal as the test UI runs it. The deployed worker has the staging D1 and Notion session
+ * bindings. The local `staging` env has neither, so they become shims that use the deployed
+ * worker's (/api/sql and /api/notion-session), and the portal code runs unchanged. Exported under
+ * the portal's own name so ctx.exports (a loopback service binding, with real RPC) finds it.
  */
 export class MembershipService extends PortalService {
-    constructor(ctx: ExecutionContext, { membership_db, ...env }: Env) {
+    constructor(ctx: ExecutionContext, { membership_db, NOTION_SESSION, ...env }: Env) {
         super(ctx, {
             ...env,
             membership_db: membership_db ?? remoteD1(env.STAGING_DB_URL, env.STAGING_DB_TOKEN),
+            NOTION_SESSION:
+                NOTION_SESSION ?? remoteNotionSession(env.STAGING_DB_URL, env.STAGING_DB_TOKEN),
         })
     }
 }
@@ -169,6 +176,7 @@ export default {
     async fetch(request, env, ctx) {
         const { pathname } = new URL(request.url)
         if (pathname === '/api/sql') return handleSql(request, env)
+        if (pathname === '/api/notion-session') return handleNotionSession(request, env)
         // Everything else the worker is given besides /api is the GitHub webhook.
         if (!pathname.startsWith('/api/')) return handleGitHubWebhook(request, env, ctx)
 
@@ -187,4 +195,5 @@ export default {
             )
         }
     },
+    email: handleNotionEmail,
 } satisfies ExportedHandler<Env>

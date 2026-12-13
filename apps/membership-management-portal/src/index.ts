@@ -3,6 +3,7 @@ import { MAX_SLUG_LENGTH, Vertical } from './db/schema'
 import { DiscordService } from './discord/discord-service'
 import { GitHubService } from './github/github-service'
 import { handleGitHubWebhook } from './github/github-webhook'
+import { handleNotionEmail } from './notion/notion-email'
 import { NotionService } from './notion/notion-service'
 import type {
     ExecRole,
@@ -33,14 +34,20 @@ class InactiveUserError extends Error {
     }
 }
 
+export { NotionSession } from './notion/notion-session'
+
 // Public HTTP goes only to the GitHub webhook; MembershipService has no fetch, so its RPC
-// methods are reachable only through service bindings.
-export default { fetch: handleGitHubWebhook } satisfies ExportedHandler<Env>
+// methods are reachable only through service bindings. Email Routing delivers the Notion
+// service account's login emails.
+export default {
+    fetch: handleGitHubWebhook,
+    email: handleNotionEmail,
+} satisfies ExportedHandler<Env>
 
 // The Worker: other Workers call these methods through the MembershipService RPC binding.
 // Each action updates D1 and then runs on every service; every RPC returns the changes the
 // services need and the names of those that didn't complete (see RPCResult).
-// GitHub App credentials are secrets (see README); GITHUB_ORG/GITHUB_EXEC_TEAM/GITHUB_LEADS_TEAM
+// GitHub App credentials are secrets (see README); GITHUB_ORG/GITHUB_LEADS_TEAM/EXEC_TEAM_NAME
 // are wrangler vars.
 export class MembershipService extends WorkerEntrypoint {
     // instance (so services) per RPC call
@@ -48,8 +55,7 @@ export class MembershipService extends WorkerEntrypoint {
     private readonly allServices: Service[] = [
         new GitHubService(this.env, this.db),
         new DiscordService(this.env, this.db),
-        // Skipped until the Notion vars and secret are set, so it doesn't fail every RPC.
-        ...(this.env.NOTION_TOKEN_V2 ? [new NotionService(this.env, this.db)] : []),
+        new NotionService(this.env, this.db),
     ]
 
     private async run(
@@ -57,17 +63,32 @@ export class MembershipService extends WorkerEntrypoint {
         services = this.allServices,
     ): Promise<RPCResult> {
         const changes: NeededChange[] = []
+        const completedServices: string[] = []
         const failedServices: FailedServices = {}
         for (const service of services) {
             try {
                 const result = await action(service)
                 changes.push(...(result.changes ?? []))
                 if (result.failed) failedServices[service.name] = undefined
+                else completedServices.push(service.name)
             } catch (error) {
-                failedServices[service.name] = toError(error)
+                const setup = service.setupChange(error)
+                if (setup) changes.push(setup)
+                failedServices[service.name] = setup ? undefined : toError(error)
             }
         }
-        return { changes: changes.length ? changes : undefined, failedServices }
+        return { changes: changes.length ? changes : undefined, completedServices, failedServices }
+    }
+
+    /** For an action with nothing to do: every service is done. */
+    private unchanged(): RPCResult {
+        return { completedServices: this.allServices.map((s) => s.name), failedServices: {} }
+    }
+
+    /** The Notion service account's email is never a member's. */
+    private checkEmail(email: string) {
+        if (email === this.env.NOTION_SERVICE_EMAIL.toLowerCase())
+            throw new Error(`${email} is the Notion service account's email`)
     }
 
     /** All users, teams and assignments, from D1 only; use the sync methods for service state. */
@@ -81,6 +102,7 @@ export class MembershipService extends WorkerEntrypoint {
         github: string | undefined,
         discord: string,
     ): Promise<RPCResult & { userId: string }> {
+        this.checkEmail(email.toLowerCase())
         // *could* error, but really shouldn't
         const user = await this.db.createUser({
             name,
@@ -103,7 +125,8 @@ export class MembershipService extends WorkerEntrypoint {
             }),
             ...(edits.discordId !== undefined && { discordId: edits.discordId.toLowerCase() }),
         }
-        if (!Object.keys(data).length) return { failedServices: {} }
+        if (!Object.keys(data).length) return this.unchanged()
+        if (data.email) this.checkEmail(data.email)
 
         // validates the user
         const { before, after } = await this.db.updateUser(userId, data)
@@ -157,7 +180,7 @@ export class MembershipService extends WorkerEntrypoint {
     async removeExec(userId: string): Promise<RPCResult> {
         // validates the user
         const { before, after: user } = await this.db.updateUser(userId, { execRole: null })
-        if (!before.execRole) return { failedServices: {} }
+        if (!before.execRole) return this.unchanged()
 
         return this.run((s) => s.removeExec(user, before.execRole!))
     }
@@ -167,7 +190,7 @@ export class MembershipService extends WorkerEntrypoint {
         if (
             slugUnavailable(
                 slug,
-                [this.env.GITHUB_EXEC_TEAM, this.env.GITHUB_LEADS_TEAM].map(teamSlugOf),
+                [this.env.EXEC_TEAM_NAME, this.env.GITHUB_LEADS_TEAM].map(teamSlugOf),
             )
         ) {
             throw new Error(
@@ -181,7 +204,7 @@ export class MembershipService extends WorkerEntrypoint {
 
     async deleteTeam(teamId: string): Promise<RPCResult> {
         const team = await this.db.deleteTeam(teamId)
-        if (team == null) return { failedServices: {} }
+        if (team == null) return this.unchanged()
 
         return this.run((s) => s.deleteTeam(team))
     }
@@ -220,7 +243,12 @@ export class MembershipService extends WorkerEntrypoint {
      * those that errored, and `rejected` those that need a person or aren't supported.
      */
     async autoFix(changes: NeededChange[]): Promise<FixResult> {
-        const result: FixResult = { failedServices: {}, failedChanges: [], rejected: [] }
+        const result: FixResult = {
+            completedServices: [],
+            failedServices: {},
+            failedChanges: [],
+            rejected: [],
+        }
         const known = (change: NeededChange) =>
             this.allServices.some((s) => s.name === change.service)
         result.rejected.push(...changes.filter((change) => !known(change)))
@@ -237,14 +265,22 @@ export class MembershipService extends WorkerEntrypoint {
         const batch = mine.filter((change) => !change.fixable || attempt.has(change))
 
         for (const s of this.allServices) {
+            const selection = batch.filter((change) => change.service === s.name)
             try {
-                const next = await s.autoFix(batch.filter((change) => change.service === s.name))
+                const next = await s.autoFix(selection)
                 deferred.push(...(next.changes ?? []))
                 result.failedChanges.push(...next.failedChanges)
                 result.rejected.push(...next.rejected)
                 if (next.failed) result.failedServices[s.name] = undefined
+                else result.completedServices.push(s.name)
             } catch (error) {
-                result.failedServices[s.name] = toError(error)
+                // A setup problem is a prerequisite (like Discord's bot_setup); nothing was attempted.
+                const setup = s.setupChange(error)
+                if (setup) {
+                    deferred.push(setup)
+                    result.rejected.push(...selection)
+                }
+                result.failedServices[s.name] = setup ? undefined : toError(error)
             }
         }
         if (deferred.length) result.changes = deferred

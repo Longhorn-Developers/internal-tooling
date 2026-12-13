@@ -318,6 +318,8 @@ export class GitHubOrg {
     private accounts = new Map<string, number | null>() // login -> user ID; null means not found
     private batchGrants = true // false once GitHub refuses batched team grants
     private calls = 0
+    /** Whether a write was sent (even if it failed), so this RPC may have changed GitHub. */
+    wrote = false
     private roleIds?: Promise<Map<string, number>> // org role name -> ID
     private roleTeams = new Map<number, Promise<Set<string>>>() // role ID -> assigned team slugs
 
@@ -352,6 +354,9 @@ export class GitHubOrg {
             await this.requestGate.before(options.method)
             if (this.calls >= HARD_CALL_BUDGET) throw new GitHubBudgetExceeded()
             this.calls++
+            // GraphQL reads are POSTs too; only mutations write.
+            if (options.method !== 'GET' && !(options['query'] ?? '').startsWith('query'))
+                this.wrote = true
             options.headers['x-github-api-version'] = '2026-03-10'
         })
         client.hook.after('request', (response) => {

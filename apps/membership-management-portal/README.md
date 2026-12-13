@@ -104,11 +104,13 @@ The Worker
 | `syncTeam(teamId)` | reports how the team differs from D1 in every service; changes nothing |
 | `syncUser(userId)` | reports how one user differs from D1 in every service; changes nothing |
 | `syncService(service)` / `syncAll()` | comprehensively audits all modeled state in one or every service; changes nothing |
-| `autoFix(changes)` | attempts up to 50 fixable changes per call (the rest are returned as deferred; Notion attempts at most 25 of its own); also returns `failedChanges: FailedChange[]`, `rejected: NeededChange[]` (manual or unsupported; never attempted), and the deferred changes as `changes` |
+| `autoFix(changes)` | attempts up to 50 fixable changes per call (the rest are returned as deferred); also returns `failedChanges: FailedChange[]`, `rejected: NeededChange[]` (manual or unsupported; never attempted), and the deferred changes as `changes` |
 
-Every RPC returns `RPCResult`: `{ changes?: NeededChange[], failedServices: { [service]: Error? } }`
-(`src/service.ts`). A service that didn't complete is a key in `failedServices`; its value is the
-error if the service threw one, and undefined if it was blocked by a missing entity. Services
+Every RPC returns `RPCResult`:
+`{ changes?: NeededChange[], completedServices: string[], failedServices: { [service]: Error? } }`
+(`src/service.ts`). Every service is in exactly one of the two. A service that didn't complete is a
+key in `failedServices`; its value is the error if the service threw one, and undefined if it was
+blocked by needed changes (then it changed nothing). Services
 return `ServiceResult`, `{ changes: NeededChange[], failed: boolean }`. A `NeededChange` is
 `{ service, kind, teamId?, userId?, target, reason, fixable, blocking }`.
 
@@ -118,6 +120,11 @@ Before an action changes anything, each service checks the entities it needs:
   `blocking` change. The service then changes nothing and is listed in `failedServices`.
 - An entity that exists but isn't set up right (e.g. missing a repository role) comes back as an
   non-blocking change, and the action still runs and counts as completed.
+- A setup problem (credentials, permissions, the service account's access) is a blocking, manual
+  change too: GitHub's `app_setup`, Discord's `bot_setup`, Notion's `account_setup`. Any RPC,
+  syncs included, reports it, as long as the service hadn't written anything yet; after a write,
+  the error stands.
+- Removals skip only what's already gone. Any other failure is still an error or a needed change.
 - Syncs report drift without writing. Actions and selected fixes check required setup before writing.
 
 Pass `changes` to `autoFix`, which makes the `fixable` ones; the others need a person (e.g. a
@@ -202,8 +209,9 @@ mutations transactional or retries ambiguous writes automatically.
   `remove_{exec,leads}_repo`. If the org doesn't have the role at all, `org_role_missing` needs a
   person. The GitHub App needs permission to read and assign organization roles; without it the
   service reports `GITHUB_FORBIDDEN`.
-- `GITHUB_EXEC_TEAM` and `GITHUB_LEADS_TEAM` are team *names*: slugified to find the team, used
-  as-is to create it.
+- `EXEC_TEAM_NAME` and `GITHUB_LEADS_TEAM` are team *names*: slugified to find the team, used
+  as-is to create it. `EXEC_TEAM_NAME` is shared with Notion (the exec teamspace's name), and no
+  D1 team may take either name.
 - Org membership follows active technical assignments: active users with a technical assignment (and active execs) are in the
   org, nobody else. Joining a technical team invites them; leaving their last technical assignment, losing
   exec with no technical assignment, or being deactivated removes them (owners too). `onboardUser`
@@ -313,7 +321,7 @@ pnpm exec wrangler secret put GITHUB_WEBHOOK_SECRET
 For local testing, put the same values in `.dev.vars` (gitignored) with `GITHUB_ORG=LHD-Staging`
 to override the production org; the key can be quoted across lines or use `\n` escapes.
 
-`GITHUB_ORG`, `GITHUB_EXEC_TEAM` and `GITHUB_LEADS_TEAM` are vars set in the dashboard
+`GITHUB_ORG`, `EXEC_TEAM_NAME` and `GITHUB_LEADS_TEAM` are vars set in the dashboard
 (`keep_vars` keeps them on deploy), like the Discord ones below.
 
 
@@ -371,3 +379,33 @@ A write failing partway can't be rolled back; sync again to see what's left.
 
 `syncService` also reports `remove_orphan_leads_member` for leftover leads-thread members;
 its target is `<thread id>/<Discord user id>` so cleanups in different orphan channels remain distinct.
+
+## Notion
+
+Notion's public API can't manage members, so `notion-api.ts` calls the private endpoints Notion's
+web app uses, signed in as a service account. They're undocumented and can change without notice.
+`notion-service.ts` is the `NotionService`. Wrangler vars: `NOTION_WORKSPACE_ID`,
+`NOTION_SERVICE_USER_ID`, `NOTION_SERVICE_EMAIL`; the exec teamspace is named `EXEC_TEAM_NAME`.
+
+- **Login:** the `NotionSession` Durable Object holds the session. Without one it emails
+  `NOTION_SERVICE_EMAIL` a login link; Email Routing hands that email to the worker's `email`
+  handler, which finishes the login. An RPC waits up to a minute after the email was sent; until
+  then it reports `account_setup` (`NOTION_LOGGING_IN`). Sessions are renewed after 30 days.
+- **Who gets what:** each team has a teamspace with the team's name; every active member of the
+  team (any vertical) is on it, leads as teamspace owners. Active execs are on the exec teamspace.
+  Users are matched to Notion accounts by email. Anyone on neither is removed from the workspace.
+- **Workspace roles:** execs are workspace owners; everyone else gets the plan's non-owner role
+  (`member` on Plus and up, `restricted_member` on Free), read from the workspace's plan only when
+  needed. Actions set the role of someone new to the workspace, `makeExec` promotes and
+  `removeExec` demotes; any other wrong role is a `set_workspace_role` change syncs report. The
+  service account is never touched, and no D1 user may have its email.
+- **Blocking:** a missing (`create_teamspace`) or archived (`restore_teamspace`) teamspace blocks
+  granting actions; several with one name (`duplicate_teamspace`) need a person. `createTeam` never
+  adopts an existing teamspace, archived ones included (`teamspace_conflict`). Setup problems (the
+  login, the service account not in `NOTION_WORKSPACE_ID`, an unknown plan) are `account_setup`.
+- Every action reads everything it needs before its first write. Revoking actions skip what's
+  already gone; `deleteTeam` archives the teamspace (Notion has no delete) and removes members left
+  with no access from the workspace.
+- Syncs also report `set_member`, `remove_member`, `remove_from_workspace` and `archive_teamspace`
+  (a teamspace no team has). `autoFix` applies the valid selections a fresh sync still reports,
+  teamspaces first.

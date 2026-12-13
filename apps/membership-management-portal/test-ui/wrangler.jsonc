@@ -3,8 +3,9 @@
  * calls it through ctx.exports, owns the staging D1 binding, serves /api/sql for local runs, and
  * receives the staging GitHub webhook at /github. Local runs don't use this file; see start.sh.
  *
- * Set in the dashboard (keep_vars preserves them): GITHUB_* and DISCORD_* vars and secrets (staging) and
- * STAGING_DB_TOKEN (secret). The UI itself has no login.
+ * Set in the dashboard (keep_vars preserves them): GITHUB_*, DISCORD_* and NOTION_* vars and secrets
+ * (staging) and STAGING_DB_TOKEN (secret). The UI itself has no login. Email Routing delivers the
+ * staging NOTION_SERVICE_EMAIL to this worker.
  */
 {
 	"$schema": "../node_modules/wrangler/config-schema.json",
@@ -24,5 +25,9 @@
 			"database_name": "membership-db-staging",
 			"database_id": "ba637e2c-967c-4d16-911d-adb644a0a3c6"
 		}
-	]
+	],
+	"durable_objects": {
+		"bindings": [{ "name": "NOTION_SESSION", "class_name": "NotionSession" }]
+	},
+	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["NotionSession"] }]
 }

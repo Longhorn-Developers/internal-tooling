@@ -10,12 +10,14 @@ local   (pnpm staging)
 deployed (pnpm staging:deploy, one worker, no login)    /api/sql
   browser ──> test-ui worker ──ctx.exports (real RPC)──> bundled portal ──> staging D1
                  └─ /api/sql: raw SQL on the staging D1 for local runs (bearer token)
+                 └─ /api/notion-session: the staging Notion session for local runs (same token)
                  └─ /github:  the staging GitHub webhook
 ```
 
-The test UI wraps `MembershipService` (`test-ui/src/worker.ts`): where `STAGING_DB_URL` is set it swaps
-`env.membership_db` for a shim that sends the SQL to the deployed worker. The portal's own code
-knows nothing about it.
+The test UI wraps `MembershipService` (`test-ui/src/worker.ts`): where the bindings are missing it
+swaps `env.membership_db` and `env.NOTION_SESSION` for shims that use the deployed worker's. The
+portal's own code knows nothing about it. Notion's login emails only reach the deployed worker, so
+local runs share its session rather than logging in themselves.
 
 It follows the portal's rules: it never writes D1 or calls GitHub itself, it only calls the portal's
 actions, syncs and `autoFix`. Syncs are explicit and read-only. After a fix it re-runs the last
@@ -49,6 +51,8 @@ Nothing detects "local" or "production". Each piece turns on only where its conf
 | --- | --- |
 | Shared-database shim (in `MembershipService`'s wrapper) | there is no `membership_db` binding: the local `staging` env |
 | `/api/sql` | there is a `membership_db` binding (the deployed worker) and `STAGING_DB_TOKEN` is set; otherwise 404 |
+| Notion session shim | there is no `NOTION_SESSION` binding: the local `staging` env |
+| `/api/notion-session` | there is a `NOTION_SESSION` binding (the deployed worker) and `STAGING_DB_TOKEN` is set; otherwise 404 |
 
 The production `membership-worker` has none of this code, so none of it runs there.
 
@@ -62,8 +66,8 @@ and the configured GitHub org and Discord server. `/api/sql` needs its token and
 Then `pnpm staging:deploy`, and point the staging GitHub webhook at `/github`.
 
 `STAGING_DB_URL` is `https://<that domain>/api/sql`, and `STAGING_DB_TOKEN` is the same secret on both sides.
-The token grants raw read and write on the staging database, so share it only through the Notion
-`test-ui/.dev.vars` download.
+The token grants raw read and write on the staging database and the staging Notion session, so
+share it only through the Notion `test-ui/.dev.vars` download.
 
 ## What the adapter allows
 

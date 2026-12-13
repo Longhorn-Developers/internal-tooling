@@ -14,7 +14,7 @@ const digest = async (text: string) =>
     new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)))
 
 /** Comparing fixed-length digests keeps the check from leaking where the tokens differ. */
-async function authorized(request: Request, token: string | undefined) {
+export async function authorized(request: Request, token: string | undefined) {
     if (!token) return false
     const [given, wanted] = await Promise.all([
         digest(request.headers.get('authorization') ?? ''),

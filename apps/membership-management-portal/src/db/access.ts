@@ -1,7 +1,7 @@
-import { and, eq, inArray, ne } from 'drizzle-orm'
+import { and, eq, inArray, ne, sql } from 'drizzle-orm'
 import { drizzle, DrizzleD1Database } from 'drizzle-orm/d1'
 import { MAX_SLUG_LENGTH, teams, teamUsers, users } from './schema'
-import type { Vertical } from './schema'
+import type { Status, Vertical } from './schema'
 
 export type User = typeof users.$inferSelect
 export type NewUser = typeof users.$inferInsert
@@ -124,22 +124,29 @@ export class MembershipDatabase {
         return { before, after }
     }
 
-    async deactivateUser(userId: string): Promise<User> {
-        const activeUser = and(eq(users.id, userId), eq(users.status, 'active'))
-        const data = { status: 'inactive' as const, dateLeft: today() }
-        const [, updated] = await this.db.batch([
-            this.db
-                .delete(teamUsers)
-                .where(
-                    inArray(
-                        teamUsers.userId,
-                        this.db.select({ id: users.id }).from(users).where(activeUser),
-                    ),
+    /**
+     * Sets a user's status in one D1 round trip, returning the row as it was and as it is now.
+     * Anyone not active loses their assignments and keeps the date they left; becoming active
+     * again clears it.
+     */
+    async setStatus(userId: string, status: Status): Promise<{ before: User; after: User }> {
+        const user = eq(users.id, userId)
+        const dateLeft = status === 'active' ? null : sql`coalesce(${users.dateLeft}, ${today()})`
+        const [[before], [after]] = await this.db.batch([
+            this.db.select().from(users).where(user),
+            this.db.update(users).set({ status, dateLeft }).where(user).returning(),
+            this.db.delete(teamUsers).where(
+                inArray(
+                    teamUsers.userId,
+                    this.db
+                        .select({ id: users.id })
+                        .from(users)
+                        .where(and(user, ne(users.status, 'active'))),
                 ),
-            this.db.update(users).set(data).where(activeUser).returning(),
+            ),
         ])
-        if (!updated[0]) throw new UpdateRecordError({ userId }, data)
-        return updated[0]
+        if (!before || !after) throw new UpdateRecordError({ userId }, { status })
+        return { before, after }
     }
 
     async getTeamMembers(teamId: string): Promise<TeamMember[]> {

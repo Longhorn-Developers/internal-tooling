@@ -72,7 +72,7 @@ share it only through the Notion `test-ui/.dev.vars` download.
 ## What the adapter allows
 
 Only these RPCs, with validated arguments: `onboardUser`, `updateUser`, `addUserToTeam`,
-`removeUserFromTeam`, `deactivateUser`, `makeExec`, `removeExec`, `createTeam`, `deleteTeam`,
+`removeUserFromTeam`, `setStatus`, `makeExec`, `removeExec`, `createTeam`, `deleteTeam`,
 `syncTeam`, `syncUser`, `syncService`, `syncAll`, `autoFix`. `getState` is the only read.
 
 ## Development

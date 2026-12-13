@@ -31,7 +31,7 @@ const methods: Record<string, Token[]> = {
     updateUser: ['s', 'e'],
     addUserToTeam: ['s', 's', 's', 'b'],
     removeUserFromTeam: ['s', 's'],
-    deactivateUser: ['s'],
+    setStatus: ['s', 's'],
     makeExec: ['s', 's'],
     removeExec: ['s'],
     createTeam: ['s'],

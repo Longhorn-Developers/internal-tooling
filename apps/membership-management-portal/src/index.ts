@@ -1,5 +1,6 @@
 import { WorkerEntrypoint } from 'cloudflare:workers'
-import { MAX_SLUG_LENGTH, Vertical } from './db/schema'
+import { MAX_SLUG_LENGTH, statusNames } from './db/schema'
+import type { Status, Vertical } from './db/schema'
 import { DiscordService } from './discord/discord-service'
 import { GitHubService } from './github/github-service'
 import { handleGitHubWebhook } from './github/github-webhook'
@@ -162,11 +163,15 @@ export class MembershipService extends WorkerEntrypoint {
         return this.run((s) => s.removeUserFromTeam(user, team))
     }
 
-    async deactivateUser(userId: string): Promise<RPCResult> {
+    /** Leaving `active` removes the user's teams and access; becoming active again onboards them. */
+    async setStatus(userId: string, status: Status): Promise<RPCResult> {
+        if (!statusNames.includes(status)) throw new Error(`Invalid status: ${status}`)
         // validates the user
-        const user = await this.db.deactivateUser(userId)
+        const { before, after } = await this.db.setStatus(userId, status)
+        const active = status === 'active'
+        if ((before.status === 'active') === active) return this.unchanged()
 
-        return this.run((s) => s.deactivateUser(user))
+        return this.run((s) => (active ? s.onboardUser(after) : s.deactivateUser(after)))
     }
 
     async makeExec(userId: string, execRole: ExecRole): Promise<RPCResult> {

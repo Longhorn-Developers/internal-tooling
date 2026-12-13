@@ -97,7 +97,7 @@ The Worker
 | `onboardUser(name, email, github, discord)` | creates an active user; also returns `userId` |
 | `addUserToTeam(userId, teamId, vertical, isLead)` | assigns the vertical, then sets up access |
 | `removeUserFromTeam(userId, teamId)` | removes every vertical on the team and its access |
-| `deactivateUser(userId)` | atomically marks the user inactive and removes D1 assignments, then removes external access |
+| `setStatus(userId, status)` | sets `applicant`/`active`/`inactive`/`alum`. Leaving `active` atomically removes D1 assignments and dates the leaving, then removes external access (services' `deactivateUser`); becoming active again onboards the user (services' `onboardUser`) |
 | `updateUser(userId, { name?, email?, githubId?, discordId? })` | edits the user; a changed or removed `githubId` moves their GitHub access (the old account is removed from the org, the new one set up) |
 | `makeExec(userId, execRole)` / `removeExec(userId)` | sets the exec role and exec access (services also get the previous role, if any); `removeExec` fully removes exec |
 | `createTeam(name)` / `deleteTeam(teamId)` | creates or deletes the team everywhere |

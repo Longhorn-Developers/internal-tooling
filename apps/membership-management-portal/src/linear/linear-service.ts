@@ -31,6 +31,8 @@ const kinds = {
     cancel_invite: {},
     suspend_user: {},
     archive_team: {},
+    team_plan_limit: { blocking: true, manual: true },
+    member_roles_unavailable: { blocking: true, manual: true },
     home_team_not_configured: { blocking: true, manual: true },
     protected_admin: { manual: true },
     missing_permissions: { blocking: true, manual: true },
@@ -87,6 +89,7 @@ type Spec = { name: string; id?: string }
 class Workspace {
     private constructor(
         readonly home: Spec,
+        readonly plan: string,
         public users: LinearUser[],
         public teams: LinearTeam[],
         public memberships: LinearMembership[],
@@ -119,7 +122,21 @@ class Workspace {
                 `${viewer.email} isn't a Linear workspace admin`,
             )
         }
-        return new Workspace({ name }, users, teams, memberships, invites)
+        const plan = viewer.organization.subscription?.type.toLowerCase() ?? 'free'
+        return new Workspace({ name }, plan, users, teams, memberships, invites)
+    }
+
+    teamCapacityChange(creating: number): NeededChange[] {
+        const limit = this.plan === 'free' ? 2 : /^basic(?:_|$)/.test(this.plan) ? 5 : Infinity
+        const active = this.teams.filter((team) => !team.retiredAt).length
+        if (!creating || active + creating <= limit) return []
+        return [
+            change(
+                'team_plan_limit',
+                this.plan,
+                `Linear allows ${limit} active teams on this plan. There are ${active} active teams and ${creating} to create. Upgrade the workspace or free team slots first.`,
+            ),
+        ]
     }
 
     userByEmail(email: string) {
@@ -147,6 +164,13 @@ class Workspace {
         )
     }
 }
+
+const memberRolesUnavailable = () =>
+    change(
+        'member_roles_unavailable',
+        'Free plan',
+        'Linear Free makes all workspace members admins. Use a paid plan to invite regular members or restrict admin access to execs.',
+    )
 
 /** A workspace member who can be added to teams, or the change explaining why they can't be. */
 function reachUser(w: Workspace, user: User): LinearUser | NeededChange {
@@ -281,6 +305,7 @@ function adminChanges(w: Workspace, user: User): NeededChange[] {
     if (!wantsAccess(user) || !found?.active || found.owner) return []
     const wanted = !!user.execRole
     if (found.admin === wanted) return []
+    if (w.plan === 'free') return [noted(memberRolesUnavailable())]
     return [
         change(
             wanted ? 'promote_admin' : found.isMe ? 'protected_admin' : 'demote_admin',
@@ -417,14 +442,13 @@ export class LinearService extends Service {
     async onboardUser(user: User): Promise<ServiceResult> {
         const w = await this.load()
         const needed = required(w, (await this.state()).teams, w.home)
+        const found = w.userByEmail(user.email)
+        const invite = !found && !w.pendingInvite(user.email)
+        if (invite && w.plan === 'free') needed.push(memberRolesUnavailable())
         if (needed.length) return done(needed, true)
 
-        const found = w.userByEmail(user.email)
-        if (!found) {
-            if (!w.pendingInvite(user.email)) {
-                await this.api.invite(lc(user.email), [w.teamNamed(w.home.name).id])
-            }
-        } else {
+        if (invite) await this.api.invite(lc(user.email), [w.teamNamed(w.home.name).id])
+        if (found) {
             if (!found.active) await this.api.unsuspendUser(found.id) // coming back
             await this.join(w, user, w.home)
         }
@@ -473,8 +497,10 @@ export class LinearService extends Service {
 
     /** Back to a regular member. Owners stay owners, and so does the account the API key belongs to. */
     async removeExec(user: User): Promise<ServiceResult> {
-        const found = (await this.load()).userByEmail(user.email)
+        const w = await this.load()
+        const found = w.userByEmail(user.email)
         if (found?.active && found.admin && !found.owner && !found.isMe) {
+            if (w.plan === 'free') return done([memberRolesUnavailable()], true)
             await this.api.changeRole(found.id, 'user')
         }
         return done()
@@ -489,10 +515,13 @@ export class LinearService extends Service {
 
     async createTeam(team: Team): Promise<ServiceResult> {
         const w = await this.load()
-        const conflicts = identityChanges(w, (await this.state()).teams, team)
-        if (conflicts.length) return done(conflicts, true)
-
-        if (!w.teamNamed(team.name)) await this.api.createTeam(team.name)
+        const missing = !w.teamNamed(team.name)
+        const needed = [
+            ...identityChanges(w, (await this.state()).teams, team),
+            ...w.teamCapacityChange(Number(missing)),
+        ]
+        if (needed.length) return done(needed, true)
+        if (missing) await this.api.createTeam(team.name)
         return done()
     }
 
@@ -545,6 +574,9 @@ export class LinearService extends Service {
             ...identityChanges(w, all, only),
             ...everyone.flatMap((team) => entityChanges(w, team)),
             ...unknownMembers(w, users, only ? teams : everyone),
+            ...w
+                .teamCapacityChange(everyone.filter(({ name }) => !w.teamNamed(name)).length)
+                .map(noted),
         ]
         if (!only) {
             const managed = new Set(everyone.map(({ name }) => lc(name)))
@@ -567,6 +599,9 @@ export class LinearService extends Service {
                     ? userChanges(w, user, assignments, everyone)
                     : membershipChanges(w, user, assignments, teams)),
             )
+        }
+        if (w.plan === 'free' && changes.some(({ kind }) => kind === 'invite_user')) {
+            changes.push(noted(memberRolesUnavailable()))
         }
         return done(changes)
     }
@@ -645,6 +680,10 @@ export class LinearService extends Service {
         const creating = new Set(
             batch.filter((c) => c.kind === 'create_team').map((c) => lc(c.target)),
         )
+        needed.push(...w.teamCapacityChange(creating.size))
+        if (w.plan === 'free' && batch.some(({ kind }) => kind === 'invite_user')) {
+            needed.push(memberRolesUnavailable())
+        }
         const { users } = await this.state()
         const usersById = new Map(users.map((user) => [user.id, user]))
         const counts = new Map<string, number>()
@@ -689,14 +728,19 @@ export class LinearService extends Service {
             )
         }
 
-        for (const c of batch) {
+        for (const [index, c] of batch.entries()) {
             const user = c.userId ? usersById.get(c.userId) : undefined
-            await this.fix(c, w, user && w.userByEmail(user.email)).catch((e) => {
+            try {
+                await this.fix(c, w, user && w.userByEmail(user.email))
+            } catch (e) {
                 failedChanges.push({
                     change: c,
                     error: e instanceof Error ? e : new Error(String(e)),
                 })
-            })
+                if (e instanceof ServiceError && e.code === 'LINEAR_FORBIDDEN') {
+                    return finish([], batch.slice(index + 1))
+                }
+            }
         }
         return finish([], [])
     }

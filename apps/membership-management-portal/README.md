@@ -458,3 +458,6 @@ ids. The setup:
   after 30 days.
 - `syncService('linear')` reports `archive_team` for visible active teams outside D1 and the
   configured home team. `autoFix` archives only selected changes that are still current.
+- Before writing, Linear checks team capacity (two active teams on Free, five on Basic). Free
+  workspaces make all members admins, so the portal reports a blocker rather than sending an
+  admin invite in place of a regular-member invite.

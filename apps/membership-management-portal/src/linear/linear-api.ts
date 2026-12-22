@@ -35,7 +35,7 @@ const PAGE_INFO = 'pageInfo { hasNextPage endCursor }'
  * Linear's published schema.
  */
 export const DOCUMENTS = {
-    viewer: `query Viewer { viewer { ${USER_FIELDS} } }`,
+    viewer: `query Viewer { viewer { ${USER_FIELDS} organization { subscription { type } } } }`,
     users: `
         query Users($after: String) {
             users(first: 100, after: $after, includeDisabled: true) {
@@ -297,8 +297,9 @@ export class LinearApi {
     // ---------- Reading the workspace ----------
 
     /** The account the API key belongs to. */
-    async viewer(): Promise<LinearUser> {
-        return (await this.request<{ viewer: LinearUser }>(DOCUMENTS.viewer)).viewer
+    async viewer() {
+        type Viewer = LinearUser & { organization: { subscription: { type: string } | null } }
+        return (await this.request<{ viewer: Viewer }>(DOCUMENTS.viewer)).viewer
     }
 
     /** Every user, suspended ones included. */

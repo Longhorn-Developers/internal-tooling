@@ -262,7 +262,7 @@ export class NotionWorkspace {
         })
     }
 
-    async createGroup(name: string): Promise<void> {
+    async createGroup(name: string): Promise<string> {
         const groups = await this.groups()
         const { groupId } = await this.call<{ groupId: string }>(
             'createPermissionGroup',
@@ -270,6 +270,7 @@ export class NotionWorkspace {
             false,
         )
         groups.push({ id: groupId, name, managedBy: 'admin_managed' })
+        return groupId
     }
 
     groupMembers(groupId: string): Promise<Map<string, TeamspaceRole>> {
@@ -409,7 +410,7 @@ export class NotionWorkspace {
     }
 
     /** Not idempotent: Notion makes another teamspace with the same name. */
-    async createTeamspace(name: string, accessLevel: AccessLevel): Promise<void> {
+    async createTeamspace(name: string, accessLevel: AccessLevel): Promise<string> {
         const teamspaces = await this.teamspaces()
         const { teamId: id } = await this.call<{ teamId: string }>(
             'createTeam',
@@ -424,6 +425,7 @@ export class NotionWorkspace {
         )
         teamspaces.set(id, { id, name, archived: false, isDefault: false, accessLevel })
         this.cache.set(`teamspace:${id}`, Promise.resolve(new Map([[this.actor, 'owner']])))
+        return id
     }
 
     teamspaceSettings(id: string): Promise<TeamspaceRecord> {

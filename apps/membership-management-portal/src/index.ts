@@ -4,6 +4,7 @@ import type { Status, Vertical } from './db/schema'
 import { DiscordService } from './discord/discord-service'
 import { GitHubService } from './github/github-service'
 import { handleGitHubWebhook } from './github/github-webhook'
+import { LinearService } from './linear/linear-service'
 import { handleNotionEmail } from './notion/notion-email'
 import { executiveTeamspaces, NotionService } from './notion/notion-service'
 import type {
@@ -57,6 +58,7 @@ export class MembershipService extends WorkerEntrypoint {
         new GitHubService(this.env, this.db),
         new DiscordService(this.env, this.db),
         new NotionService(this.env, this.db),
+        new LinearService(this.env, this.db),
     ]
 
     private async run(
@@ -200,6 +202,7 @@ export class MembershipService extends WorkerEntrypoint {
                     this.env.GITHUB_LEADS_TEAM,
                     this.env.NOTION_EXEC_GROUP,
                     this.env.NOTION_DESIGN_TEAM,
+                    this.env.LINEAR_HOME_TEAM?.trim(),
                     ...executiveTeamspaces(this.env),
                 ]
                     .filter(Boolean)

@@ -36,7 +36,7 @@ type SpaceSpec = { name: string; teamId?: string; group?: GroupSpec; access: Acc
 type Model = { users: User[]; groups: GroupSpec[]; spaces: SpaceSpec[] }
 type Work = {
     change: NeededChange
-    apply?: () => Promise<void>
+    apply?: () => Promise<unknown>
     groupId?: string
     memberId?: string
 }
@@ -122,18 +122,16 @@ export class NotionService extends Service {
                 failed: true,
             }
         const execGroup = groups.find(({ name }) => lc(name) === lc(executive.name))!
-        await this.ws.createGroup(team.name)
-        await this.ws.createTeamspace(team.name, 'open')
-        const [space] = await this.ws.teamspacesNamed(team.name)
-        const group = groups.find(({ name }) => lc(name) === lc(team.name))!
+        const groupId = await this.ws.createGroup(team.name)
+        const spaceId = await this.ws.createTeamspace(team.name, 'open')
         await this.ws.setTeamspaceMember(
-            space.id,
+            spaceId,
             { entity_type: 'group', group_id: execGroup.id },
             'owner',
         )
         await this.ws.setTeamspaceMember(
-            space.id,
-            { entity_type: 'group', group_id: group.id },
+            spaceId,
+            { entity_type: 'group', group_id: groupId },
             'member',
         )
         return this.done()
@@ -838,7 +836,7 @@ export class NotionService extends Service {
         reason: string,
         teamId?: string,
         userId?: string,
-        apply?: () => Promise<void>,
+        apply?: () => Promise<unknown>,
     ): Work {
         return {
             change: {

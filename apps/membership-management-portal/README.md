@@ -447,9 +447,14 @@ ids. The setup:
   account) and change nothing if a blocking change is reported (`create_team`, `invite_user`,
   `unsuspend_user`, ...).
 - `onboardUser` invites the user into the home team (an existing account is just added to it).
+- When `autoFix` creates the home team, it also enables Linear's native auto-join setting. Linear's
+  public API exposes this setting for updates but not reads, so sync cannot detect drift for an
+  existing home team.
 - `deactivateUser` suspends the account and cancels a pending invite; it keeps their team memberships.
 - Linear won't remove someone from their last team: removals report `last_team_membership` instead.
 - Sync reports both missing and stale workspace admin access for active members; `autoFix` can
   promote or demote them. The workspace owner and API-key account are protected from demotion.
 - `deleteTeam` archives the matching Linear team. Linear permanently deletes it and its issues
   after 30 days.
+- `syncService('linear')` reports `archive_team` for visible active teams outside D1 and the
+  configured home team. `autoFix` archives only selected changes that are still current.

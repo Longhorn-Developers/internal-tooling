@@ -14,7 +14,7 @@ export type LinearUser = {
     owner: boolean
     isMe: boolean // the account the API key belongs to
 }
-export type LinearTeam = { id: string; name: string; key: string }
+export type LinearTeam = { id: string; name: string; key: string; retiredAt: string | null }
 export type LinearMembership = { id: string; teamId: string; userId: string }
 export type LinearInvite = {
     id: string
@@ -46,7 +46,7 @@ export const DOCUMENTS = {
     teams: `
         query Teams($after: String) {
             teams(first: 100, after: $after) {
-                nodes { id name key }
+                nodes { id name key retiredAt }
                 ${PAGE_INFO}
             }
         }`,
@@ -66,7 +66,11 @@ export const DOCUMENTS = {
         }`,
     createTeam: `
         mutation CreateTeam($name: String!) {
-            teamCreate(input: { name: $name }) { success team { id name key } }
+            teamCreate(input: { name: $name }) { success team { id name key retiredAt } }
+        }`,
+    setDefaultTeam: `
+        mutation SetDefaultTeam($id: String!) {
+            teamUpdate(id: $id, input: { joinByDefault: true }) { success }
         }`,
     deleteTeam: `mutation DeleteTeam($id: String!) { teamDelete(id: $id) { success } }`,
     addMember: `
@@ -329,6 +333,14 @@ export class LinearApi {
             throw new ServiceError(SERVICE, 'LINEAR_REJECTED', false, 'Linear created no team')
         }
         return teamCreate.team
+    }
+
+    async setDefaultTeam(id: string): Promise<void> {
+        const { teamUpdate } = await this.request<{ teamUpdate: { success: boolean } }>(
+            DOCUMENTS.setDefaultTeam,
+            { id },
+        )
+        this.ensure(teamUpdate, 'set the default team')
     }
 
     /** Archives a team; Linear deletes it for good after 30 days, and `teamUnarchive` can undo it before then. */

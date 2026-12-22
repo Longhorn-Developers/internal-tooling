@@ -30,6 +30,7 @@ const kinds = {
     demote_admin: {},
     cancel_invite: {},
     suspend_user: {},
+    archive_team: {},
     home_team_not_configured: { blocking: true, manual: true },
     protected_admin: { manual: true },
     missing_permissions: { blocking: true, manual: true },
@@ -545,6 +546,19 @@ export class LinearService extends Service {
             ...everyone.flatMap((team) => entityChanges(w, team)),
             ...unknownMembers(w, users, only ? teams : everyone),
         ]
+        if (!only) {
+            const managed = new Set(everyone.map(({ name }) => lc(name)))
+            for (const team of w.teams) {
+                if (team.retiredAt || managed.has(lc(team.name))) continue
+                changes.push(
+                    change(
+                        'archive_team',
+                        team.id,
+                        `Archive "${team.name}" (${team.key}): it is not a D1 team or the Linear home team. Linear permanently deletes the team and its issues after 30 days.`,
+                    ),
+                )
+            }
+        }
         for (const user of users) {
             const inScope =
                 !only || assignments.some((a) => a.userId === user.id && a.teamId === only.id)
@@ -634,6 +648,21 @@ export class LinearService extends Service {
         const { users } = await this.state()
         const usersById = new Map(users.map((user) => [user.id, user]))
         const counts = new Map<string, number>()
+        if (batch.some(({ kind }) => kind === 'archive_team')) {
+            const active = w.teams.filter((team) => !team.retiredAt).length + creating.size
+            if (batch.filter(({ kind }) => kind === 'archive_team').length >= active) {
+                const missingHome = entityChanges(w, w.home)
+                if (missingHome.length) needed.push(...missingHome)
+                else
+                    needed.push(
+                        change(
+                            'setup_conflict',
+                            w.home.name,
+                            'Linear requires at least one active team; keep an active team before archiving these teams',
+                        ),
+                    )
+            }
+        }
         for (const c of batch) {
             if (c.kind === 'invite_user' || c.kind === 'add_team_member') {
                 const teams =
@@ -675,7 +704,24 @@ export class LinearService extends Service {
     private async fix(c: NeededChange, w: Workspace, found?: LinearUser): Promise<void> {
         switch (c.kind) {
             case 'create_team':
-                if (!w.teamNamed(c.target)) w.teams.push(await this.api.createTeam(c.target))
+                if (!w.teamNamed(c.target)) {
+                    const team = await this.api.createTeam(c.target)
+                    w.teams.push(team)
+                    if (lc(c.target) === lc(w.home.name)) await this.api.setDefaultTeam(team.id)
+                }
+                return
+
+            case 'archive_team':
+                if (w.teams.filter((team) => !team.retiredAt).length <= 1) {
+                    throw new ServiceError(
+                        SERVICE,
+                        'LAST_TEAM',
+                        false,
+                        'Linear requires at least one active team',
+                    )
+                }
+                await this.api.deleteTeam(c.target)
+                w.teams = w.teams.filter(({ id }) => id !== c.target)
                 return
 
             case 'invite_user':

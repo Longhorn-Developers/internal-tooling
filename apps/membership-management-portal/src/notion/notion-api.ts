@@ -288,8 +288,9 @@ export class NotionWorkspace {
                     ids.map((id) => `${id}|${groupId}|${this.spaceId}`),
                 )
                 for (const [index, { membership_type: type }] of records.entries()) {
-                    // Restricted workspace members have ordinary membership in the group.
-                    const role = type === 'restricted_member' ? 'member' : type
+                    // Notion also omits membership_type for ordinary group members.
+                    const role =
+                        type === undefined || type === 'restricted_member' ? 'member' : type
                     if (role !== 'owner' && role !== 'member')
                         throw new Error(
                             `Notion returned an unknown group membership role for group ${groupId}: ${typeof type === 'string' ? JSON.stringify(type) : type === null ? 'null' : typeof type}`,

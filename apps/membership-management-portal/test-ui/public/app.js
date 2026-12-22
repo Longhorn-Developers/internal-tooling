@@ -1,6 +1,6 @@
 const VERTICALS = ['product', 'technical', 'design']
 const STATUSES = ['applicant', 'active', 'inactive', 'alum']
-const SERVICES = ['github', 'discord', 'notion']
+const SERVICES = ['github', 'discord', 'notion', 'linear']
 const EXEC_ROLES = [
     'President',
     'Product Director',
@@ -417,7 +417,7 @@ function teamCard(team) {
                         class: 'ghost danger',
                         onclick: () =>
                             confirm(
-                                `Delete ${team.name}? This removes its assignments, GitHub teams and Discord roles, and archives its Notion teamspace.`,
+                                `Delete ${team.name}? This removes its assignments, GitHub teams and Discord roles, archives its Notion teamspace, and schedules its Linear team and issues for deletion after 30 days.`,
                             ) && run('deleteTeam', team.id),
                     },
                     'Delete',

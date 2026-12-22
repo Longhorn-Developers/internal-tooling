@@ -425,3 +425,30 @@ names, when creating D1 teams.
   Run sync again after creating or restoring missing resources to see their membership changes.
 - **Deletion:** deleting a team archives the teamspace, clears the team's managed group
   memberships, and removes people from the workspace if they have no remaining managed access.
+
+## Linear
+
+`linear-api.ts` is a typed GraphQL client, `linear-members.ts` defines which statuses should have
+access, and `linear-service.ts` reconciles Linear with D1. Set `LINEAR_HOME_TEAM` to
+`Longhorn Developers` in the dashboard or `.dev.vars`. The secret `LINEAR_API_KEY` must be a
+workspace admin's personal API key; missing or rejected credentials are reported as
+`missing_permissions`.
+
+D1 teams match Linear teams by name and D1 users match Linear users by email, so D1 stores no Linear
+ids. The setup:
+
+- every D1 team has a Linear team, and its members are members of it;
+- a **home team**, named by the `LINEAR_HOME_TEAM` var, exists and everyone is a member;
+- execs (any `exec_role`) are workspace admins;
+- team ownership is managed separately in Linear.
+
+- Actions load the workspace, check everything they need (the team, the home team, an active
+  account) and change nothing if a blocking change is reported (`create_team`, `invite_user`,
+  `unsuspend_user`, ...).
+- `onboardUser` invites the user into the home team (an existing account is just added to it).
+- `deactivateUser` suspends the account and cancels a pending invite; it keeps their team memberships.
+- Linear won't remove someone from their last team: removals report `last_team_membership` instead.
+- Sync reports both missing and stale workspace admin access for active members; `autoFix` can
+  promote or demote them. The workspace owner and API-key account are protected from demotion.
+- `deleteTeam` archives the matching Linear team. Linear permanently deletes it and its issues
+  after 30 days.

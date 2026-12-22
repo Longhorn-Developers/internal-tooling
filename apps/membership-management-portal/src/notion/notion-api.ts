@@ -283,14 +283,18 @@ export class NotionWorkspace {
             const members = new Map<string, TeamspaceRole>()
             for (let offset = 0; offset < userIds.length; offset += 50) {
                 const ids = userIds.slice(offset, offset + 50)
-                const records = await this.records<{ membership_type: TeamspaceRole }>(
+                const records = await this.records<{ membership_type?: unknown }>(
                     table,
                     ids.map((id) => `${id}|${groupId}|${this.spaceId}`),
                 )
-                for (const [index, record] of records.entries()) {
-                    if (record.membership_type !== 'owner' && record.membership_type !== 'member')
-                        throw new Error('Notion returned an unknown group membership role')
-                    members.set(ids[index], record.membership_type)
+                for (const [index, { membership_type: type }] of records.entries()) {
+                    // Restricted workspace members have ordinary membership in the group.
+                    const role = type === 'restricted_member' ? 'member' : type
+                    if (role !== 'owner' && role !== 'member')
+                        throw new Error(
+                            `Notion returned an unknown group membership role for group ${groupId}: ${typeof type === 'string' ? JSON.stringify(type) : type === null ? 'null' : typeof type}`,
+                        )
+                    members.set(ids[index], role)
                 }
             }
             return members

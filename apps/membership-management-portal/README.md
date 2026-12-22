@@ -411,7 +411,8 @@ names, when creating D1 teams.
 - **Workspace roles:** execs are workspace owners; everyone else gets the plan's non-owner role
   (`member` on Plus and up, `restricted_member` on Free), read from the workspace's plan only when
   needed. Actions set the role of someone new to the workspace, `makeExec` promotes and
-  `removeExec` demotes; any other wrong role is a `set_workspace_role` change syncs report. The
+  `removeExec` demotes. Sync reports incorrect roles as `set_workspace_role` changes, including
+  existing restricted members who should become regular members on Plus and up. The
   service account is kept, and no D1 user may have its email. A workspace plan that only offers
   restricted membership for a lead reports `group_owner_role`: restricted members can't own groups.
 - **Blocking:** missing groups or teamspaces and archived teamspaces must be created or restored

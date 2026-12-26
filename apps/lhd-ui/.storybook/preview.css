@@ -1,5 +1,5 @@
 @reference "../src/styles.css";
 
 body {
-    @apply bg-white text-neutral-900 dark:bg-neutral-900 dark:text-neutral-200;
+    @apply lhd:bg-white lhd:text-neutral-900 lhd:dark:bg-neutral-900 lhd:dark:text-neutral-200;
 }

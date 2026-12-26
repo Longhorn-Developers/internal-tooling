@@ -2,16 +2,16 @@ import clsx from 'clsx'
 import { forwardRef, type ComponentPropsWithRef, type ElementType, type ReactNode } from 'react'
 
 const variants = {
-    mini: 'text-mini',
-    small: 'text-small',
-    p: 'text-p',
-    h4: 'text-h4',
-    'h3-sub': 'text-h3-sub',
-    h3: 'text-h3',
-    'h2-sub': 'text-h2-sub',
-    h2: 'text-h2',
-    'h1-sub': 'text-h1-sub',
-    h1: 'text-h1',
+    mini: 'lhd:text-mini',
+    small: 'lhd:text-small',
+    p: 'lhd:text-p',
+    h4: 'lhd:text-h4',
+    'h3-sub': 'lhd:text-h3-sub',
+    h3: 'lhd:text-h3',
+    'h2-sub': 'lhd:text-h2-sub',
+    h2: 'lhd:text-h2',
+    'h1-sub': 'lhd:text-h1-sub',
+    h1: 'lhd:text-h1',
 } as const
 
 export type TextVariant = keyof typeof variants
@@ -37,7 +37,12 @@ export const Text: TextComponent = forwardRef<HTMLElement, OwnProps<ElementType>
         <Comp
             {...props}
             ref={ref}
-            className={clsx('not-italic text-content', variants[variant], className)}
+            className={clsx(
+                'lhdui',
+                'lhd:font-sans lhd:not-italic lhd:text-content',
+                variants[variant],
+                className,
+            )}
         />
     ),
 )

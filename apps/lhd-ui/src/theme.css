@@ -1,6 +1,6 @@
 /* ========= SPACING ========= */
 
-@theme {
+@theme inline {
     --spacing-spacing-1: 0.125rem;
     --spacing-spacing-2: 0.25rem;
     --spacing-spacing-3: 0.5rem;
@@ -12,7 +12,7 @@
 }
 
 /* Typography */
-@theme {
+@theme inline {
     --text-mini: 0.79rem;
     --text-mini--font-weight: 500;
     --text-mini--letter-spacing: 0;
@@ -62,7 +62,7 @@
  * generated variations (lighter < 500 < darker). There is intentionally no 500.
  */
 
-@theme {
+@theme inline {
     --color-ut-white: #ffffff;
 
     --color-ut-burnt-orange: #bf5700;

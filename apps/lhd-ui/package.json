@@ -34,11 +34,11 @@
     },
     "scripts": {
         "build:pack": "vp pack",
-        "build:tailwind": "tailwindcss -i src/styles.css -o dist/styles.css --minify",
+        "build:tailwind": "node scripts/build-css.mjs",
         "build": "pnpm build:pack && pnpm build:tailwind",
         "prepublishOnly": "pnpm build",
         "dev:pack": "vp pack --watch",
-        "dev:tailwind": "tailwindcss -i src/styles.css -o dist/styles.css --watch",
+        "dev:tailwind": "node scripts/build-css.mjs --watch",
         "dev": "concurrently \"pnpm dev:pack\" \"pnpm dev:tailwind\"",
         "storybook": "storybook dev -p 6006",
         "build-storybook": "storybook build"

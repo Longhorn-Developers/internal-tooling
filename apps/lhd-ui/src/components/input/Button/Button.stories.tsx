@@ -49,7 +49,7 @@ export const Neutral: Story = { args: { variant: 'minimal', color: 'neutral' } }
 export const Small: Story = {
     args: { size: 'small' },
     render: (args) => (
-        <div className="flex gap-spacing-5">
+        <div className="lhd:flex lhd:gap-spacing-5">
             {variants.map((variant) => (
                 <Button {...args} key={variant} variant={variant} />
             ))}
@@ -69,13 +69,13 @@ export const Disabled: Story = {
 
 export const Grid: Story = {
     render: (args) => (
-        <div className="flex flex-col gap-spacing-5">
-            <div className="flex gap-spacing-5">
+        <div className="lhd:flex lhd:flex-col lhd:gap-spacing-5">
+            <div className="lhd:flex lhd:gap-spacing-5">
                 {variants.map((variant) => (
                     <Button {...args} key={variant} variant={variant} />
                 ))}
             </div>
-            <div className="flex gap-spacing-5">
+            <div className="lhd:flex lhd:gap-spacing-5">
                 {variants.map((variant) => (
                     <Button {...args} key={variant} variant={variant} disabled />
                 ))}
@@ -86,9 +86,9 @@ export const Grid: Story = {
 
 export const PrettyColors: Story = {
     render: (args) => (
-        <div className="flex flex-col gap-spacing-5">
+        <div className="lhd:flex lhd:flex-col lhd:gap-spacing-5">
             {colors.map((color) => (
-                <div className="flex items-center gap-spacing-5" key={color}>
+                <div className="lhd:flex lhd:items-center lhd:gap-spacing-5" key={color}>
                     <Button {...args} color={color} />
                     <Button {...args} variant="outline" color={color} />
                     <Button {...args} variant="minimal" color={color} />

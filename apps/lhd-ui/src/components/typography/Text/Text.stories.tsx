@@ -30,7 +30,7 @@ export const AllVariants: Story = {
         children: 'The quick brown fox jumps over the lazy dog.',
     },
     render: (props) => (
-        <div className="flex flex-col gap-spacing-5">
+        <div className="lhd:flex lhd:flex-col lhd:gap-spacing-5">
             <Text {...props} variant="mini" />
             <Text {...props} variant="small" />
             <Text {...props} variant="p" />
@@ -55,7 +55,7 @@ export const HeadingWithRef: Story = {
     render: function HeadingWithRef() {
         const ref = useRef<HTMLHeadingElement>(null)
         return (
-            <div className="flex flex-col gap-spacing-5">
+            <div className="lhd:flex lhd:flex-col lhd:gap-spacing-5">
                 <Text as="h2" variant="h2" ref={ref} tabIndex={-1}>
                     Notifications
                 </Text>
@@ -69,7 +69,7 @@ export const LinkWithRef: Story = {
     render: function LinkWithRef() {
         const ref = useRef<HTMLAnchorElement>(null)
         return (
-            <div className="flex flex-col gap-spacing-5">
+            <div className="lhd:flex lhd:flex-col lhd:gap-spacing-5">
                 <Text as="a" href="#notifications" ref={ref}>
                     Notification settings
                 </Text>
@@ -81,11 +81,14 @@ export const LinkWithRef: Story = {
 
 export const NestedThemes: Story = {
     render: () => (
-        <div data-theme="light" className="flex flex-col gap-spacing-5 bg-ut-white p-spacing-5">
+        <div
+            data-theme="light"
+            className="lhd:flex lhd:flex-col lhd:gap-spacing-5 lhd:bg-ut-white lhd:p-spacing-5"
+        >
             <Text>Light text</Text>
-            <div data-theme="dark" className="bg-ut-charcoal-950 p-spacing-5">
+            <div data-theme="dark" className="lhd:bg-ut-charcoal-950 lhd:p-spacing-5">
                 <Text>Dark text</Text>
-                <div data-theme="light" className="bg-ut-white p-spacing-5">
+                <div data-theme="light" className="lhd:bg-ut-white lhd:p-spacing-5">
                     <Text>Nested light text</Text>
                 </div>
             </div>

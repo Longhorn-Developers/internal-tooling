@@ -57,7 +57,7 @@ element. Its ref follows the chosen element.
 
 Set `data-theme="dark"` on the document or a container to use dark mode.
 Semantic colors live in `src/styles.css`. Brand colors, spacing, and typography
-live in `src/theme.css`. Use static Tailwind classes so the build can find them.
+live in `src/theme.css`. Use static `lhd:`-prefixed Tailwind classes so the build can find them.
 All component styles ship in the single exported stylesheet.
 
 Keep stories beside their components and export components and prop types from

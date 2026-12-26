@@ -45,13 +45,14 @@ export const SwitchButton = forwardRef<HTMLButtonElement, SwitchButtonProps>(
             checked={isChecked}
             defaultChecked={defaultChecked}
             className={clsx(
-                'group focusable relative inline-flex h-8 w-13 min-w-13 items-center rounded-full bg-switch transition-colors duration-200 ease-in-out data-checked:bg-switch-on enabled:cursor-pointer disabled:cursor-not-allowed disabled:opacity-50',
+                'lhdui',
+                'lhd:group lhd:focusable lhd:relative lhd:inline-flex lhd:h-8 lhd:w-13 lhd:min-w-13 lhd:items-center lhd:rounded-full lhd:bg-switch lhd:transition-colors lhd:duration-200 lhd:ease-in-out lhd:data-checked:bg-switch-on lhd:enabled:cursor-pointer lhd:disabled:cursor-not-allowed lhd:disabled:opacity-50',
                 className,
             )}
         >
             <span
                 aria-hidden="true"
-                className="inline-block h-6 w-6 translate-x-1 rounded-full bg-ut-white transition-transform duration-200 ease-in-out group-data-checked:translate-x-6"
+                className="lhd:inline-block lhd:h-6 lhd:w-6 lhd:translate-x-1 lhd:rounded-full lhd:bg-ut-white lhd:transition-transform lhd:duration-200 lhd:ease-in-out lhd:group-data-checked:translate-x-6"
             />
         </Switch>
     ),
